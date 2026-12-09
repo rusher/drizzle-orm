@@ -231,7 +231,7 @@ export class MySqlDialect {
 		return collectTo;
 	};
 
-	private buildWithCTE(queries: Subquery[] | undefined): SQL | undefined {
+	protected buildWithCTE(queries: Subquery[] | undefined): SQL | undefined {
 		if (!queries?.length) return undefined;
 
 		const queriesLen = queries.length;
@@ -335,7 +335,7 @@ export class MySqlDialect {
 	 *
 	 * If `isSingleTable` is true, then columns won't be prefixed with table name
 	 */
-	private buildSelection(
+	protected buildSelection(
 		fields: SelectedFieldsOrdered,
 		{ isSingleTable = false, table }: {
 			isSingleTable?: boolean;
@@ -500,14 +500,14 @@ export class MySqlDialect {
 		return new SQL(chunks);
 	}
 
-	private buildLimit(limit: number | Placeholder | undefined): SQL | undefined {
+	protected buildLimit(limit: number | Placeholder | undefined): SQL | undefined {
 		// Binary protocol bug bypass
 		return limit === undefined
 			? undefined
 			: sql` limit ${sql.param(limit, this.paginationEncoder)}`;
 	}
 
-	private buildOrderBy(
+	protected buildOrderBy(
 		orderBy: (MySqlColumn | SQL | SQL.Aliased)[] | undefined,
 	): SQL | undefined {
 		return orderBy && orderBy.length > 0
@@ -525,6 +525,20 @@ export class MySqlDialect {
 		return indexes && indexes.length > 0
 			? sql` ${new StringChunk(indexFor)} INDEX ${indexes.map((it) => sql.identifier(it))}`
 			: undefined;
+	}
+
+	protected buildLockingClause(lockingClause: MySqlSelectConfig['lockingClause']): SQL | undefined {
+		if (!lockingClause) return undefined;
+
+		const { config, strength } = lockingClause;
+		const lockingClauseSql = sql` for ${new StringChunk(strength)}`;
+		if (config.noWait) {
+			lockingClauseSql.append(sql` nowait`);
+		} else if (config.skipLocked) {
+			lockingClauseSql.append(sql` skip locked`);
+		}
+
+		return lockingClauseSql;
 	}
 
 	buildSelectQuery({
@@ -676,16 +690,7 @@ export class MySqlDialect {
 			indexFor: 'IGNORE',
 		});
 
-		let lockingClausesSql;
-		if (lockingClause) {
-			const { config, strength } = lockingClause;
-			lockingClausesSql = sql` for ${new StringChunk(strength)}`;
-			if (config.noWait) {
-				lockingClausesSql.append(sql` nowait`);
-			} else if (config.skipLocked) {
-				lockingClausesSql.append(sql` skip locked`);
-			}
-		}
+		const lockingClausesSql = this.buildLockingClause(lockingClause);
 
 		const finalQuery =
 			sql`${withSql}select${distinctSql} ${selection} from ${tableSql}${useIndexSql}${forceIndexSql}${ignoreIndexSql}${joinsSql}${whereSql}${groupBySql}${havingSql}${orderBySql}${limitSql}${offsetSql}${lockingClausesSql}${
@@ -898,7 +903,7 @@ export class MySqlDialect {
 		};
 	}
 
-	private collectRelationalQuery({
+	protected collectRelationalQuery({
 		schema,
 		table,
 		tableConfig,
@@ -1095,7 +1100,7 @@ export class MySqlDialect {
 		return selection;
 	}
 
-	private collectLimitOffset(
+	protected collectLimitOffset(
 		collectTo: SQLChunk[],
 		limit: number | Placeholder | undefined,
 		offset: number | Placeholder | undefined,
