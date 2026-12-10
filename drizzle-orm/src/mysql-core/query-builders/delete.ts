@@ -28,7 +28,8 @@ export type MySqlDeleteWithout<
 			T['_']['table'],
 			T['_']['queryResult'],
 			TDynamic,
-			T['_']['excludedMethods'] | K
+			T['_']['excludedMethods'] | K,
+			T['_']['row']
 		>,
 		T['_']['excludedMethods'] | K
 	>;
@@ -52,10 +53,11 @@ export type MySqlDeleteDynamic<T extends AnyMySqlDelete> = MySqlDeleteKind<
 	T['_']['table'],
 	T['_']['queryResult'],
 	true,
-	never
+	never,
+	T['_']['row']
 >;
 
-export type AnyMySqlDelete = MySqlDeleteBase<any, any, any, any, any>;
+export type AnyMySqlDelete = MySqlDeleteBase<any, any, any, any, any, any>;
 
 export interface MySqlDeleteHKTBase {
 	/** How the builder's runtime wraps its results */
@@ -64,6 +66,8 @@ export interface MySqlDeleteHKTBase {
 	queryResult: unknown;
 	dynamic: boolean;
 	excludedMethods: string;
+	/** Row of the result, for a dialect built on this one whose statement returns rows. `never`: no rows */
+	row: unknown;
 	_type: unknown;
 }
 
@@ -73,7 +77,8 @@ export interface MySqlDeleteHKT extends MySqlDeleteHKTBase {
 		Assume<this['table'], MySqlTable>,
 		Assume<this['queryResult'], MySqlQueryResultHKT>,
 		this['dynamic'],
-		this['excludedMethods']
+		this['excludedMethods'],
+		this['row']
 	>;
 }
 
@@ -83,11 +88,13 @@ export type MySqlDeleteKind<
 	TQueryResult extends MySqlQueryResultHKT,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
+	TRow = never,
 > = (T & {
 	table: TTable;
 	queryResult: TQueryResult;
 	dynamic: TDynamic;
 	excludedMethods: TExcludedMethods;
+	row: TRow;
 })['_type'];
 
 export interface MySqlDeleteBase<
@@ -96,13 +103,15 @@ export interface MySqlDeleteBase<
 	TQueryResult extends MySqlQueryResultHKT,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
-> extends SQLWrapper, MySqlRunnableQueryMethods<THKT['runtime'], MySqlQueryResultKind<TQueryResult, never>, never> {
+	TRow = never,
+> extends SQLWrapper, MySqlRunnableQueryMethods<THKT['runtime'], MySqlQueryResultKind<TQueryResult, TRow>, TRow> {
 	readonly _: {
 		readonly hkt: THKT;
 		readonly table: TTable;
 		readonly queryResult: TQueryResult;
 		readonly dynamic: TDynamic;
 		readonly excludedMethods: TExcludedMethods;
+		readonly row: TRow;
 	};
 }
 
@@ -115,6 +124,8 @@ export class MySqlDeleteBase<
 	TDynamic extends boolean = false,
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	TExcludedMethods extends string = never,
+	// eslint-disable-next-line @typescript-eslint/no-unused-vars
+	TRow = never,
 > implements SQLWrapper {
 	static readonly [entityKind]: string = 'MySqlDelete';
 	static [Symbol.hasInstance](value: unknown): boolean {

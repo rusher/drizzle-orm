@@ -15,12 +15,12 @@ export type MySqlAsyncUpdate<
 
 export type MySqlAsyncUpdatePrepare<T extends AnyMySqlAsyncUpdate> = MySqlAsyncPreparedQuery<
 	MySqlPreparedQueryConfig & {
-		execute: MySqlQueryResultKind<T['_']['queryResult'], never>;
-		iterator: never;
+		execute: MySqlQueryResultKind<T['_']['queryResult'], T['_']['row']>;
+		iterator: T['_']['row'];
 	}
 >;
 
-export type AnyMySqlAsyncUpdate = MySqlAsyncUpdateBase<any, any, any, any>;
+export type AnyMySqlAsyncUpdate = MySqlAsyncUpdateBase<any, any, any, any, any>;
 
 export interface MySqlAsyncUpdateHKT extends MySqlUpdateHKTBase {
 	runtime: MySqlAsyncRuntimeHKT;
@@ -28,7 +28,8 @@ export interface MySqlAsyncUpdateHKT extends MySqlUpdateHKTBase {
 		Assume<this['table'], MySqlTable>,
 		Assume<this['queryResult'], MySqlQueryResultHKT>,
 		this['dynamic'],
-		this['excludedMethods']
+		this['excludedMethods'],
+		this['row']
 	>;
 }
 
@@ -40,12 +41,13 @@ export interface MySqlAsyncUpdateBase<
 	TDynamic extends boolean = false,
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	TExcludedMethods extends string = never,
-> extends QueryPromise<MySqlQueryResultKind<TQueryResult, never>> {
+	TRow = never,
+> extends QueryPromise<MySqlQueryResultKind<TQueryResult, TRow>> {
 	/**
 	 * Runs the query and returns an async iterator over its rows, with values for any `sql.placeholder()` it contains.
 	 * Streams rows when the driver supports it
 	 */
-	iterator(placeholderValues?: Record<string, unknown>): AsyncGenerator<never>;
+	iterator(placeholderValues?: Record<string, unknown>): AsyncGenerator<TRow>;
 }
 
 export class MySqlAsyncUpdateBase<
@@ -53,7 +55,8 @@ export class MySqlAsyncUpdateBase<
 	TQueryResult extends MySqlQueryResultHKT,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
-> extends MySqlUpdateBase<MySqlAsyncUpdateHKT, TTable, TQueryResult, TDynamic, TExcludedMethods> {
+	TRow = never,
+> extends MySqlUpdateBase<MySqlAsyncUpdateHKT, TTable, TQueryResult, TDynamic, TExcludedMethods, TRow> {
 	static override readonly [entityKind]: string = 'MySqlAsyncUpdate';
 
 	declare protected session: MySqlAsyncSession<TQueryResult, any>;
