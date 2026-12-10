@@ -3,10 +3,9 @@ import { entityKind } from '~/entity.ts';
 import { DrizzleError } from '~/errors.ts';
 import { MySqlDialect } from '~/mysql-core/dialect.ts';
 import type { MySqlBuildRelationalQueryConfig, MySqlDialectConfig } from '~/mysql-core/dialect.ts';
-import type { MySqlDeleteConfig } from '~/mysql-core/query-builders/delete.ts';
 import type { MySqlInsertConfig } from '~/mysql-core/query-builders/insert.ts';
-import type { MySqlSelectConfig } from '~/mysql-core/query-builders/select.types.ts';
-import type { MySqlUpdateConfig } from '~/mysql-core/query-builders/update.ts';
+import type { MySqlSelectConfig, SelectedFieldsOrdered } from '~/mysql-core/query-builders/select.types.ts';
+import type { MySqlTable } from '~/mysql-core/table.ts';
 import type { AnyOne, BuildRelationalQueryResult, DBQueryConfigRoot, WithContainer } from '~/relations.ts';
 import {
 	buildRqbColumn,
@@ -23,6 +22,8 @@ import { commonStringChunks, StringChunk } from '~/sql/common-chunks.ts';
 import { SQL, sql } from '~/sql/sql.ts';
 import type { SQLChunk } from '~/sql/sql.ts';
 import { Qualifier, TableColumns } from '~/table.ts';
+import type { MariaDbDeleteConfig } from './query-builders/delete.ts';
+import type { MariaDbUpdateConfig } from './query-builders/update.ts';
 import {
 	formatMariaDbVersion,
 	isMariaDbVersionAtLeast,
@@ -129,33 +130,49 @@ export class MariaDbDialect extends MySqlDialect {
 		return super.buildSelectQuery(config);
 	}
 
-	override buildUpdateQuery(config: MySqlUpdateConfig): SQL {
+	override buildUpdateQuery(config: MariaDbUpdateConfig): SQL {
 		if (config.withList?.length) this.assertSupports('cteInUpdateDelete', '`with ... update`');
+		if (!config.returning) return super.buildUpdateQuery(config);
 
-		return super.buildUpdateQuery(config);
+		this.assertSupports('updateReturning', '`update ... returning`');
+		return this.buildReturning(config, config.returning, (statement) => super.buildUpdateQuery(statement));
 	}
 
-	override buildDeleteQuery(config: MySqlDeleteConfig): SQL {
+	override buildDeleteQuery(config: MariaDbDeleteConfig): SQL {
 		if (config.withList?.length) this.assertSupports('cteInUpdateDelete', '`with ... delete`');
+		if (!config.returning) return super.buildDeleteQuery(config);
 
-		return super.buildDeleteQuery(config);
+		return this.buildReturning(config, config.returning, (statement) => super.buildDeleteQuery(statement));
 	}
 
-	/** `$returningId()` is a real `returning` clause: the rows are the ones the server inserted */
+	/** `returning()` and `$returningId()` are a real `returning` clause: the rows are the ones the server inserted */
 	override buildInsertQuery(config: MySqlInsertConfig): { sql: SQL; generatedIds: Record<string, unknown>[] } {
-		const { returning, comment } = config;
-		if (!returning?.length) return super.buildInsertQuery(config);
+		if (!config.returning?.length) return super.buildInsertQuery(config);
 
-		// `returning` goes before the comment, which closes the query
-		const built = super.buildInsertQuery(comment === undefined ? config : { ...config, comment: undefined });
+		let generatedIds: Record<string, unknown>[] = [];
+		const sql = this.buildReturning(config, config.returning, (statement) => {
+			const built = super.buildInsertQuery(statement);
+			generatedIds = built.generatedIds;
+			return built.sql;
+		});
+		return { sql, generatedIds };
+	}
+
+	/** A statement followed by its `returning` clause, which goes before the comment that closes the query */
+	private buildReturning<TConfig extends { table: MySqlTable; comment?: SQL }>(
+		config: TConfig,
+		returning: SelectedFieldsOrdered,
+		buildStatement: (config: TConfig) => SQL,
+	): SQL {
+		const { comment } = config;
 		const chunks: SQLChunk[] = [
-			built.sql,
+			buildStatement(comment === undefined ? config : { ...config, comment: undefined }),
 			mariadbStringChunks.returning,
 			this.buildSelection(returning, { isSingleTable: true, table: config.table }),
 		];
 		if (comment !== undefined) chunks.push(commonStringChunks[' '], comment);
 
-		return { sql: new SQL(chunks), generatedIds: built.generatedIds };
+		return new SQL(chunks);
 	}
 
 	/**

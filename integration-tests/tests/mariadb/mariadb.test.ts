@@ -1,6 +1,6 @@
 import 'dotenv/config';
-import { count, defineRelations, eq, gt, sql } from 'drizzle-orm';
-import { drizzle, mariadbInitSql } from 'drizzle-orm/mariadb';
+import { count, defineRelations, desc, eq, gt, sql } from 'drizzle-orm';
+import { drizzle, type MariaDbDriverDatabase, mariadbInitSql } from 'drizzle-orm/mariadb';
 import {
 	bigint,
 	boolean,
@@ -10,6 +10,7 @@ import {
 	json,
 	type MariaDbDialect,
 	mariadbTable,
+	oldValue,
 	parseMariaDbVersion,
 	serial,
 	text,
@@ -55,6 +56,9 @@ const skips = new Set([
 ]);
 
 const dialectOf = (db: unknown) => (db as { dialect: MariaDbDialect }).dialect;
+
+/** The database of the test as what it is: the fixture, shared with MySQL, types it as a MySQL database */
+const mariadbOf = (db: unknown) => db as MariaDbDriverDatabase;
 
 const one = (db: { select: (fields: any) => any }): Promise<{ one: number }[]> =>
 	db.select({ one: sql<number>`1` }).from(sql`dual`);
@@ -193,6 +197,129 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 
 		expect(await db.insert(users).values([{ name: 'John' }, { name: 'Jane' }]).$returningId())
 			.toStrictEqual([{ id: keys[0] }, { id: keys[1] }]);
+	});
+
+	const createCarsTable = (name: string) =>
+		mariadbTable(name, {
+			id: serial('id').primaryKey(),
+			brand: varchar('brand', { length: 32 }).notNull().unique(),
+			price: decimal('price', { precision: 10, scale: 2 }).notNull().default('0.00'),
+			sold: boolean('sold').notNull().default(false),
+			tags: json('tags').$type<string[]>(),
+		});
+
+	test('insert ... returning', async ({ db: mysqlDb, push }) => {
+		const db = mariadbOf(mysqlDb);
+		const cars = createCarsTable('mdb_returning_3');
+		await push({ cars });
+
+		expect(
+			await db.insert(cars).values([{ brand: 'BMW', price: '10.50', tags: ['a', 'b'] }, { brand: 'Audi' }]).returning(),
+		)
+			.toStrictEqual([
+				{ id: 1, brand: 'BMW', price: '10.50', sold: false, tags: ['a', 'b'] },
+				{ id: 2, brand: 'Audi', price: '0.00', sold: false, tags: null },
+			]);
+		expect(
+			await db.insert(cars).values({ brand: 'Fiat' }).returning({
+				id: cars.id,
+				upper: sql<string>`upper(${cars.brand})`,
+			}),
+		).toStrictEqual([{ id: 3, upper: 'FIAT' }]);
+
+		// The rows are the ones the statement wrote: the updated one too, the ignored one not
+		expect(
+			await db.insert(cars).values([{ brand: 'BMW', sold: true }, { brand: 'Kia' }])
+				.onDuplicateKeyUpdate({ set: { price: '99.00' } })
+				.returning({ brand: cars.brand, price: cars.price, sold: cars.sold }),
+		).toStrictEqual([{ brand: 'BMW', price: '99.00', sold: false }, { brand: 'Kia', price: '0.00', sold: false }]);
+		expect(
+			await db.insert(cars).ignore().values([{ brand: 'Kia' }, { brand: 'Seat' }]).returning({ brand: cars.brand }),
+		)
+			.toStrictEqual([{ brand: 'Seat' }]);
+
+		const prepared = db.insert(cars).values({ brand: sql.placeholder('brand') }).returning({ brand: cars.brand })
+			.prepare();
+		expect(await prepared.execute({ brand: 'Opel' })).toStrictEqual([{ brand: 'Opel' }]);
+		expect(await prepared.execute({ brand: 'Saab' })).toStrictEqual([{ brand: 'Saab' }]);
+
+		expect(
+			await db.transaction((tx) => tx.insert(cars).values({ brand: 'Lada' }).returning({ brand: cars.brand })),
+		).toStrictEqual([{ brand: 'Lada' }]);
+
+		// The rows can be read one by one
+		const streamed: { brand: string }[] = [];
+		const stream = db.insert(cars).values([{ brand: 'Mini' }, { brand: 'Smart' }]).returning({ brand: cars.brand });
+		for await (const row of stream.iterator()) streamed.push(row);
+		expect(streamed).toStrictEqual([{ brand: 'Mini' }, { brand: 'Smart' }]);
+
+		// The clause closes the statement, before its comment
+		expect(db.insert(cars).values({ brand: 'x' }).returning({ id: cars.id }).comment({ app: 'test' }).toSQL().sql)
+			.toBe(
+				"insert into `mdb_returning_3` (`id`, `brand`, `price`, `sold`, `tags`) values (default, ?, default, default, default) returning `id` /*app='test'*/",
+			);
+	});
+
+	test('delete ... returning', async ({ db: mysqlDb, push }) => {
+		const db = mariadbOf(mysqlDb);
+		const cars = createCarsTable('mdb_returning_4');
+		await push({ cars });
+		await db.insert(cars).values([{ brand: 'BMW', tags: ['a'] }, { brand: 'Audi' }, { brand: 'Fiat' }, {
+			brand: 'Kia',
+		}]);
+
+		expect(await db.delete(cars).where(eq(cars.brand, 'BMW')).returning())
+			.toStrictEqual([{ id: 1, brand: 'BMW', price: '0.00', sold: false, tags: ['a'] }]);
+		expect(await db.delete(cars).orderBy(desc(cars.id)).limit(1).returning({ id: cars.id, brand: cars.brand }))
+			.toStrictEqual([{ id: 4, brand: 'Kia' }]);
+		expect(await db.delete(cars).where(eq(cars.brand, 'none')).returning()).toStrictEqual([]);
+
+		const prepared = db.delete(cars).where(eq(cars.id, sql.placeholder('id'))).returning({ brand: cars.brand })
+			.prepare();
+		expect(await prepared.execute({ id: 2 })).toStrictEqual([{ brand: 'Audi' }]);
+		expect(await prepared.execute({ id: 2 })).toStrictEqual([]);
+
+		expect(db.delete(cars).where(eq(cars.id, 3)).returning({ id: cars.id }).toSQL())
+			.toMatchObject({ sql: 'delete from `mdb_returning_4` where `mdb_returning_4`.`id` = ? returning `id`' });
+		expect(await db.select({ brand: cars.brand }).from(cars)).toStrictEqual([{ brand: 'Fiat' }]);
+	});
+
+	test('update ... returning needs MariaDB 13.0.1', async ({ db: mysqlDb, push, client }) => {
+		const db = mariadbOf(mysqlDb);
+		const cars = createCarsTable('mdb_returning_5');
+		await push({ cars });
+		await db.insert(cars).values([{ brand: 'BMW', price: '10.00' }, { brand: 'Audi', price: '20.00' }]);
+
+		const sell = () => db.update(cars).set({ sold: true }).where(eq(cars.brand, 'BMW')).returning();
+
+		// What the server itself does is what the dialect has to know about its version
+		const serverSupportsIt = await client.query('update mdb_returning_5 set sold = sold returning id')
+			.then(() => true, () => false);
+		expect(dialectOf(db).supports('updateReturning')).toBe(serverSupportsIt);
+
+		if (!serverSupportsIt) {
+			const message =
+				/`update \.\.\. returning` requires MariaDB 13\.0\.1 or later, the server version is \d+\.\d+\.\d+$/;
+			expect(() => sell().toSQL()).toThrow(message);
+			await expect((async () => await sell())()).rejects.toThrow(message);
+			// Without the clause, the update is the one of every version
+			expect(await db.update(cars).set({ sold: true }).where(eq(cars.brand, 'BMW'))).toMatchObject({ affectedRows: 1 });
+			return;
+		}
+
+		expect(await sell()).toStrictEqual([{ id: 1, brand: 'BMW', price: '10.00', sold: true, tags: null }]);
+		expect(
+			await db.update(cars).set({ price: sql`${cars.price} * 2` }).orderBy(cars.id).limit(2).returning({
+				id: cars.id,
+				before: oldValue(cars.price),
+				after: cars.price,
+			}),
+		).toStrictEqual([{ id: 1, before: '10.00', after: '20.00' }, { id: 2, before: '20.00', after: '40.00' }]);
+		expect(await db.update(cars).set({ sold: false }).where(eq(cars.brand, 'none')).returning()).toStrictEqual([]);
+
+		const prepared = db.update(cars).set({ tags: ['x'] }).where(eq(cars.id, sql.placeholder('id')))
+			.returning({ before: oldValue(cars.tags), after: cars.tags }).prepare();
+		expect(await prepared.execute({ id: 2 })).toStrictEqual([{ before: null, after: ['x'] }]);
 	});
 
 	test('lateral joins are refused', async ({ db }) => {
