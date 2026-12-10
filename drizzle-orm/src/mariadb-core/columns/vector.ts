@@ -43,12 +43,14 @@ export class MariaDbVector<T extends ColumnBaseConfig<'array vector'>>
 		return `vector(${this.length})`;
 	}
 
-	/** The value as the server stores it: each number as a 32-bit float, the low byte first */
-	override mapToDriverValue = (value: number[]): Buffer => {
-		const bytes = Buffer.allocUnsafe(value.length * 4);
-		for (let i = 0; i < value.length; i++) bytes.writeFloatLE(value[i]!, i * 4);
-		return bytes;
-	};
+	override mapToDriverValue = vectorToBytes;
+}
+
+/** A vector as the server stores it: each number as a 32-bit float, the low byte first */
+export function vectorToBytes(vector: readonly number[]): Buffer {
+	const bytes = Buffer.allocUnsafe(vector.length * 4);
+	for (let i = 0; i < vector.length; i++) bytes.writeFloatLE(vector[i]!, i * 4);
+	return bytes;
 }
 
 export interface MariaDbVectorConfig {

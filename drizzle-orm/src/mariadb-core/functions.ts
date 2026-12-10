@@ -1,5 +1,8 @@
+import type { AnyColumn } from '~/column.ts';
+import { is } from '~/entity.ts';
 import type { MySqlColumn } from '~/mysql-core/columns/common.ts';
-import { type SQL, sql } from '~/sql/sql.ts';
+import { Placeholder, type SQL, sql, type SQLWrapper } from '~/sql/sql.ts';
+import { vectorToBytes } from './columns/vector.ts';
 
 /**
  * The value a column had before an `update`, in its `returning` clause (MariaDB 13.0.1).
@@ -16,3 +19,68 @@ export function oldValue<TColumn extends MySqlColumn>(
 ): SQL<TColumn['_']['notNull'] extends true ? TColumn['_']['data'] : TColumn['_']['data'] | null> {
 	return sql`old_value(${column})`.mapWith(column) as SQL<any>;
 }
+
+/**
+ * A vector given to a function of the server: its numbers, a placeholder for them, a `vector` column, or an
+ * expression
+ */
+export type VectorOperand = readonly number[] | SQLWrapper;
+
+type NullOfVectorOperand<T> = T extends readonly number[] | Placeholder ? never
+	: T extends AnyColumn ? T['_']['notNull'] extends true ? never : null
+	: T extends SQL<infer TData> | SQL.Aliased<infer TData> ? null extends TData ? null : never
+	: null;
+
+/** What a distance function returns: `null` when one of the vectors is */
+export type VectorDistance<TLeft extends VectorOperand, TRight extends VectorOperand> =
+	| number
+	| NullOfVectorOperand<TLeft>
+	| NullOfVectorOperand<TRight>;
+
+const vectorEncoder = { mapToDriverValue: vectorToBytes };
+
+const vectorOperand = (operand: VectorOperand): SQLWrapper =>
+	Array.isArray(operand) || is(operand, Placeholder)
+		? sql.param(operand as number[] | Placeholder<string, number[]>, vectorEncoder)
+		: operand as SQLWrapper;
+
+const vectorDistance = (name: string) =>
+<TLeft extends VectorOperand, TRight extends VectorOperand>(
+	left: TLeft,
+	right: TRight,
+): SQL<VectorDistance<TLeft, TRight>> => sql`${sql.raw(name)}(${vectorOperand(left)}, ${vectorOperand(right)})`;
+
+/**
+ * Euclidean (L2) distance between two vectors (MariaDB 11.7): the smaller, the closer. The server returns `null`
+ * for vectors of different sizes.
+ *
+ * @example
+ * ```ts
+ * // The 5 documents closest to an embedding, and how far each is
+ * const distance = vecDistanceEuclidean(documents.embedding, embedding);
+ * await db.select({ id: documents.id, distance }).from(documents).orderBy(distance).limit(5);
+ * ```
+ */
+export const vecDistanceEuclidean = vectorDistance('vec_distance_euclidean');
+
+/**
+ * Cosine distance between two vectors (MariaDB 11.7): 0 for the same direction, 2 for opposite ones. The server
+ * returns `null` for vectors of different sizes.
+ *
+ * @example
+ * ```ts
+ * await db.select().from(documents).orderBy(vecDistanceCosine(documents.embedding, embedding)).limit(5);
+ * ```
+ */
+export const vecDistanceCosine = vectorDistance('vec_distance_cosine');
+
+/**
+ * Distance between a column and a vector, in the measure of the vector index of the column (MariaDB 11.8). The
+ * server refuses it for a column without a vector index.
+ *
+ * @example
+ * ```ts
+ * await db.select().from(documents).orderBy(vecDistance(documents.embedding, embedding)).limit(5);
+ * ```
+ */
+export const vecDistance = vectorDistance('vec_distance');

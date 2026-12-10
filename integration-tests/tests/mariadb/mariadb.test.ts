@@ -1,11 +1,12 @@
 import 'dotenv/config';
-import { count, defineRelations, desc, eq, gt, sql } from 'drizzle-orm';
+import { count, defineRelations, desc, eq, gt, is, sql } from 'drizzle-orm';
 import { drizzle, type MariaDbDriverDatabase, mariadbInitSql } from 'drizzle-orm/mariadb';
 import {
 	bigint,
 	boolean,
 	datetime,
 	decimal,
+	getTableConfig,
 	inet4,
 	inet6,
 	int,
@@ -13,12 +14,18 @@ import {
 	json,
 	type MariaDbDialect,
 	mariadbTable,
+	MariaDbVectorIndex,
 	oldValue,
 	parseMariaDbVersion,
 	serial,
 	text,
 	uuid,
 	varchar,
+	vecDistance,
+	vecDistanceCosine,
+	vecDistanceEuclidean,
+	vector,
+	vectorIndex,
 } from 'drizzle-orm/mariadb-core';
 import { migrate } from 'drizzle-orm/mariadb/migrator';
 import * as mariadb from 'mariadb';
@@ -571,20 +578,66 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			expect(await db.query.documents.findMany({ with: { chunks: { orderBy: { id: 'asc' } } } }))
 				.toStrictEqual([{ id: 1, title: 'manual', chunks: rows }]);
 
-			// A vector is a parameter like another: compared, and given to the functions of the server
-			const nearest = db.select({ id: chunks.id }).from(chunks)
-				.orderBy(sql`vec_distance_euclidean(${chunks.embedding}, ${sql.placeholder('to')})`).limit(1);
 			expect(await db.select({ id: chunks.id }).from(chunks).where(eq(chunks.embedding, [0.1, 0.2, 0.3])))
 				.toStrictEqual([{ id: 2 }]);
-			expect(await nearest.execute({ to: chunks.embedding.mapToDriverValue([0, 0, 0]) })).toStrictEqual([{ id: 2 }]);
-			expect(await nearest.prepare().execute({ to: chunks.embedding.mapToDriverValue([1, 2, -3]) }))
-				.toStrictEqual([{ id: 1 }]);
-			expect(
-				await db.select({ id: chunks.id }).from(chunks)
-					.orderBy(sql`vec_distance_cosine(${chunks.embedding}, ${sql.param([1, 2, -3], chunks.embedding)})`).limit(1),
-			).toStrictEqual([{ id: 1 }]);
 		} finally {
 			await db.$client.end();
+		}
+	});
+
+	test('vector index and distance functions', async ({ db: mysqlDb, client }) => {
+		const db = mariadbOf(mysqlDb);
+		const places = mariadbTable('mdb_places', {
+			id: serial('id').primaryKey(),
+			position: vector('position', { dimensions: 2 }).notNull(),
+			previous: vector('previous', { dimensions: 2 }),
+		}, (t) => [vectorIndex('mdb_places_position_idx').on(t.position).m(8).distance('cosine')]);
+
+		// The index is one of the indexes of the table, with what a vector index has more
+		const [index] = getTableConfig(places).indexes;
+		expect(is(index, MariaDbVectorIndex) && index.vector).toStrictEqual({ m: 8, distance: 'cosine' });
+		expect(index!.config).toMatchObject({ name: 'mdb_places_position_idx', columns: [places.position] });
+		expect(() => (vectorIndex('idx').on(places.position) as any).using('btree')).toThrow(/no `using` clause/);
+
+		const created = await client.query(
+			'create table mdb_places (id serial primary key, position vector(2) not null, previous vector(2), '
+				+ 'vector index mdb_places_position_idx (position) m=8 distance=cosine)',
+		).then(() => true, () => false);
+		expect(created).toBe(isMariaDbVersionAtLeast(dialectOf(db).serverVersion, { major: 11, minor: 7, patch: 0 }));
+		if (!created) return;
+
+		await db.insert(places).values([
+			{ position: [3, 4], previous: [0, 0] },
+			{ position: [0, 1] },
+			{ position: [-6, -8], previous: [-6, -5] },
+		]);
+
+		// The numbers, a placeholder for them, or another column
+		const fromOrigin = vecDistanceEuclidean(places.position, [0, 0]);
+		expect(await db.select({ id: places.id, distance: fromOrigin }).from(places).orderBy(fromOrigin))
+			.toStrictEqual([{ id: 2, distance: 1 }, { id: 1, distance: 5 }, { id: 3, distance: 10 }]);
+		const nearest = db.select({ id: places.id }).from(places)
+			.orderBy(vecDistanceEuclidean(places.position, sql.placeholder('to'))).limit(1);
+		expect(await nearest.execute({ to: [-5, -8] })).toStrictEqual([{ id: 3 }]);
+		expect(await nearest.prepare().execute({ to: [3, 3] })).toStrictEqual([{ id: 1 }]);
+		expect(
+			await db.select({ id: places.id, moved: vecDistanceEuclidean(places.previous, places.position) }).from(places)
+				.orderBy(places.id),
+		).toStrictEqual([{ id: 1, moved: 5 }, { id: 2, moved: null }, { id: 3, moved: 3 }]);
+
+		// Cosine distance: 0 in the same direction, 2 in the opposite one
+		const direction = vecDistanceCosine(places.position, [3, 4]);
+		const byDirection = [{ id: 1, distance: 0 }, { id: 2, distance: 0.2 }, { id: 3, distance: 2 }];
+		const rounded = (rows: { id: number; distance: number }[]) =>
+			rows.map((row) => ({ ...row, distance: Number(row.distance.toFixed(6)) }));
+		expect(rounded(await db.select({ id: places.id, distance: direction }).from(places).orderBy(direction)))
+			.toStrictEqual(byDirection);
+
+		// `vec_distance` is the measure of the index, the cosine one here
+		if (isMariaDbVersionAtLeast(dialectOf(db).serverVersion, { major: 11, minor: 8, patch: 0 })) {
+			const indexed = vecDistance(places.position, [3, 4]);
+			expect(rounded(await db.select({ id: places.id, distance: indexed }).from(places).orderBy(indexed).limit(3)))
+				.toStrictEqual(byDirection);
 		}
 	});
 
