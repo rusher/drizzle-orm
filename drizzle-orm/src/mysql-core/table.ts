@@ -124,7 +124,11 @@ export function mysqlTableWithSchema<
 	return table as any;
 }
 
-export interface MySqlTableFn<TSchemaName extends string | undefined = undefined> {
+export interface MySqlTableFn<
+	TSchemaName extends string | undefined = undefined,
+	/** Column builders the columns callback receives: the MySQL ones, or those of a dialect built on this one */
+	TColumnBuilders = MySqlColumnBuilders,
+> {
 	<
 		TTableName extends string,
 		TColumnsMap extends Record<string, ColumnBuilderBase>,
@@ -147,7 +151,7 @@ export interface MySqlTableFn<TSchemaName extends string | undefined = undefined
 		TColumnsMap extends Record<string, ColumnBuilderBase>,
 	>(
 		name: TTableName,
-		columns: (columnTypes: MySqlColumnBuilders) => TColumnsMap,
+		columns: (columnTypes: TColumnBuilders) => TColumnsMap,
 		extraConfig?: (
 			self: BuildColumns<TTableName, TColumnsMap, 'mysql'>,
 		) => (MySqlTableExtraConfigValue | MySqlTableExtraConfigValue[])[],
@@ -222,7 +226,7 @@ export interface MySqlTableFn<TSchemaName extends string | undefined = undefined
 		TColumnsMap extends Record<string, ColumnBuilderBase>,
 	>(
 		name: TTableName,
-		columns: (columnTypes: MySqlColumnBuilders) => TColumnsMap,
+		columns: (columnTypes: TColumnBuilders) => TColumnsMap,
 		extraConfig: (self: BuildColumns<TTableName, TColumnsMap, 'mysql'>) => MySqlTableExtraConfig,
 	): MySqlTableWithColumns<{
 		name: TTableName;
