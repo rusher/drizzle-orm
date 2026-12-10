@@ -1,8 +1,10 @@
 import type { AnyColumn } from '~/column.ts';
 import { is } from '~/entity.ts';
+import { DrizzleError } from '~/errors.ts';
 import type { MySqlColumn } from '~/mysql-core/columns/common.ts';
 import { Placeholder, type SQL, sql, type SQLWrapper } from '~/sql/sql.ts';
 import { vectorToBytes } from './columns/vector.ts';
+import type { MariaDbSequence } from './sequence.ts';
 
 /**
  * The value a column had before an `update`, in its `returning` clause (MariaDB 13.0.1).
@@ -84,3 +86,42 @@ export const vecDistanceCosine = vectorDistance('vec_distance_cosine');
  * ```
  */
 export const vecDistance = vectorDistance('vec_distance');
+
+/**
+ * Takes the next number of a sequence. A number is taken once, by whoever asks first, and is not given back when
+ * the transaction rolls back.
+ *
+ * The number is read as a `number`: for a sequence that goes past `Number.MAX_SAFE_INTEGER`, write
+ * `` sql<bigint>`nextval(${sequence})`.mapWith(BigInt) ``.
+ *
+ * @example
+ * ```ts
+ * const [{ number }] = await db.select({ number: nextval(orderNumbers) }).from(sql`dual`);
+ * await db.insert(orders).values({ number: nextval(orderNumbers), customerId: 1 });
+ * ```
+ */
+export function nextval(sequence: MariaDbSequence): SQL<number> {
+	return sql`nextval(${sequence})`.mapWith(Number);
+}
+
+/** The number this connection last took from a sequence with `nextval`, `null` when it has taken none */
+export function lastval(sequence: MariaDbSequence): SQL<number | null> {
+	return sql`lastval(${sequence})`.mapWith(Number);
+}
+
+/**
+ * Moves a sequence: its next number is the one after `value`, or `value` itself with `isUsed: false`. The result
+ * is `value`, or `null` when the sequence was already past it and stayed where it was.
+ *
+ * The server takes `value` as a literal, so it is written in the SQL: it cannot be a placeholder.
+ */
+export function setval(
+	sequence: MariaDbSequence,
+	value: number | bigint,
+	{ isUsed = true }: { isUsed?: boolean } = {},
+): SQL<number | null> {
+	if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+		throw new DrizzleError({ message: `setval() takes an integer, as a bigint past the safe integers: got ${value}` });
+	}
+	return sql`setval(${sequence}, ${sql.raw(`${value}${isUsed ? '' : ', false'}`)})`.mapWith(Number);
+}

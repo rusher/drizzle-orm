@@ -1,12 +1,15 @@
 import type { Casing } from '~/casing.ts';
 import { entityKind } from '~/entity.ts';
 import { MySqlSchema } from '~/mysql-core/schema.ts';
+import { type mariadbSequence, mariadbSequenceWithSchema } from './sequence.ts';
 import { type MariaDbTableFn, mariadbTableWithSchema } from './table.ts';
 
 export class MariaDbSchema<TName extends string = string> extends MySqlSchema<TName> {
 	static override readonly [entityKind]: string = 'MariaDbSchema';
 
 	override table: MariaDbTableFn<TName> = mariadbTableWithSchema(this.schemaName, this.casing);
+
+	sequence: typeof mariadbSequence = (name, options) => mariadbSequenceWithSchema(name, options, this.schemaName);
 }
 
 /**

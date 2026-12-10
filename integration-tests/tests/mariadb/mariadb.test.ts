@@ -12,12 +12,17 @@ import {
 	int,
 	isMariaDbVersionAtLeast,
 	json,
+	lastval,
 	type MariaDbDialect,
+	mariadbSchema,
+	mariadbSequence,
 	mariadbTable,
 	MariaDbVectorIndex,
+	nextval,
 	oldValue,
 	parseMariaDbVersion,
 	serial,
+	setval,
 	text,
 	uuid,
 	varchar,
@@ -660,6 +665,48 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			await db.select({ title: sql<string>`extractvalue(${feeds.body}, '/feed/title')` }).from(feeds)
 				.where(eq(feeds.id, 1)),
 		).toStrictEqual([{ title: 'News' }]);
+	});
+
+	test('sequences', async ({ db: mysqlDb, client }) => {
+		const db = mariadbOf(mysqlDb);
+		const orderNumbers = mariadbSequence('mdb_order_numbers', { startWith: 1000, increment: 10 });
+		const qualified = mariadbSchema(client.database!).sequence('mdb_order_numbers');
+		const orders = mariadbTable('mdb_orders', {
+			number: bigint('number', { mode: 'number' }).primaryKey(),
+			customer: varchar('customer', { length: 32 }).notNull(),
+		});
+		expect(orderNumbers).toMatchObject({
+			seqName: 'mdb_order_numbers',
+			seqOptions: { startWith: 1000, increment: 10 },
+			schema: undefined,
+		});
+		expect(qualified.schema).toBe(client.database);
+
+		await client.query('create sequence mdb_order_numbers start with 1000 increment by 10');
+		await client.query('create table mdb_orders (number bigint primary key, customer varchar(32) not null)');
+		const last = () => db.select({ last: lastval(orderNumbers) }).from(sql`dual`);
+		const next = db.select({ number: nextval(qualified) }).from(sql`dual`);
+
+		expect(await last()).toStrictEqual([{ last: null }]);
+		expect(await next).toStrictEqual([{ number: 1000 }]);
+		expect(await next.prepare().execute()).toStrictEqual([{ number: 1010 }]);
+		expect(
+			await db.insert(orders).values([
+				{ number: nextval(orderNumbers), customer: 'Dan' },
+				{ number: nextval(orderNumbers), customer: 'Andrew' },
+			]).returning(),
+		).toStrictEqual([{ number: 1020, customer: 'Dan' }, { number: 1030, customer: 'Andrew' }]);
+		expect(await last()).toStrictEqual([{ last: 1030 }]);
+
+		// Moved forward, not back; with `isUsed: false` the value itself is the next number
+		const move = (...args: Parameters<typeof setval>) => db.select({ at: setval(...args) }).from(sql`dual`);
+		expect(await move(orderNumbers, 2000)).toStrictEqual([{ at: 2000 }]);
+		expect(await move(orderNumbers, 1500)).toStrictEqual([{ at: null }]);
+		expect(await next).toStrictEqual([{ number: 2010 }]);
+		expect(await move(qualified, 3000n, { isUsed: false })).toStrictEqual([{ at: 3000 }]);
+		expect(await db.select({ number: sql<bigint>`next value for ${orderNumbers}`.mapWith(BigInt) }).from(sql`dual`))
+			.toStrictEqual([{ number: 3000n }]);
+		expect(() => setval(orderNumbers, 1.5)).toThrow(/takes an integer/);
 	});
 
 	test('relations: more than 1 MiB is read whole, a result the server cut is an error', async ({ client }) => {
