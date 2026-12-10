@@ -6,7 +6,10 @@ import {
 	boolean,
 	datetime,
 	decimal,
+	inet4,
+	inet6,
 	int,
+	isMariaDbVersionAtLeast,
 	json,
 	type MariaDbDialect,
 	mariadbTable,
@@ -14,6 +17,7 @@ import {
 	parseMariaDbVersion,
 	serial,
 	text,
+	uuid,
 	varchar,
 } from 'drizzle-orm/mariadb-core';
 import { migrate } from 'drizzle-orm/mariadb/migrator';
@@ -466,6 +470,143 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			await plain.end();
 			await prepared.end();
 		}
+	});
+
+	test('uuid, inet4 and inet6 columns', async ({ client }) => {
+		const hosts = mariadbTable('mdb_hosts', (t) => ({
+			id: t.uuid('id').primaryKey(),
+			name: t.varchar('name', { length: 32 }).notNull(),
+		}));
+		const addresses = mariadbTable('mdb_addresses', {
+			id: serial('id').primaryKey(),
+			hostId: uuid('host_id').notNull(),
+			v4: inet4('v4'),
+			v6: inet6('v6'),
+		});
+		const relations = defineRelations({ hosts, addresses }, (r) => ({
+			hosts: { addresses: r.many.addresses({ from: r.hosts.id, to: r.addresses.hostId }) },
+		}));
+		expect([hosts.id, addresses.v4, addresses.v6].map((column) => column.getSQLType()))
+			.toStrictEqual(['uuid', 'inet4', 'inet6']);
+
+		await client.query('create table mdb_hosts (id uuid primary key, name varchar(32) not null)');
+		await client.query('create table mdb_addresses (id serial primary key, host_id uuid not null, v4 inet4, v6 inet6)');
+
+		const db = drizzle({ connection: connectionConfig(client.database), relations });
+		try {
+			// Whatever the form written, the server returns one form
+			const id = '550e8400-e29b-41d4-a716-446655440000';
+			expect(
+				await db.insert(hosts).values({ id: '550E8400E29B41D4A716446655440000', name: 'gateway' }).returning(),
+			).toStrictEqual([{ id, name: 'gateway' }]);
+			await db.insert(addresses).values([
+				{ hostId: id, v4: '192.168.1.10', v6: '2001:DB8:0:0:0:FF00:42:8329' },
+				{ hostId: id.toUpperCase() },
+			]);
+
+			const rows = [
+				{ id: 1, hostId: id, v4: '192.168.1.10', v6: '2001:db8::ff00:42:8329' },
+				{ id: 2, hostId: id, v4: null, v6: null },
+			];
+			// Text protocol, binary protocol, and inside the JSON of a relational query
+			const byHost = db.select().from(addresses).where(eq(addresses.hostId, sql.placeholder('host')))
+				.orderBy(addresses.id);
+			expect(await byHost.execute({ host: id.toUpperCase() })).toStrictEqual(rows);
+			expect(await byHost.prepare().execute({ host: id })).toStrictEqual(rows);
+			expect(await db.query.hosts.findMany({ with: { addresses: { orderBy: { id: 'asc' } } } }))
+				.toStrictEqual([{ id, name: 'gateway', addresses: rows }]);
+
+			expect(await db.select({ v6: addresses.v6 }).from(addresses).where(eq(addresses.v6, '2001:db8::ff00:42:8329')))
+				.toStrictEqual([{ v6: '2001:db8::ff00:42:8329' }]);
+		} finally {
+			await db.$client.end();
+		}
+	});
+
+	test('vector column', async ({ db: mysqlDb, client }) => {
+		const documents = mariadbTable('mdb_documents', {
+			id: serial('id').primaryKey(),
+			title: varchar('title', { length: 32 }).notNull(),
+		});
+		const chunks = mariadbTable('mdb_chunks', (t) => ({
+			id: t.serial('id').primaryKey(),
+			documentId: t.bigint('document_id', { mode: 'number', unsigned: true }).notNull(),
+			embedding: t.vector('embedding', { dimensions: 3 }).notNull(),
+			wide: t.vector('wide', { dimensions: 100 }),
+		}));
+		const relations = defineRelations({ documents, chunks }, (r) => ({
+			documents: { chunks: r.many.chunks({ from: r.documents.id, to: r.chunks.documentId }) },
+		}));
+		expect([chunks.embedding, chunks.wide].map((column) => column.getSQLType()))
+			.toStrictEqual(['vector(3)', 'vector(100)']);
+
+		const created = await client.query(
+			'create table mdb_chunks (id serial primary key, document_id bigint unsigned not null, '
+				+ 'embedding vector(3) not null, wide vector(100))',
+		).then(() => true, () => false);
+		expect(created).toBe(isMariaDbVersionAtLeast(dialectOf(mysqlDb).serverVersion, { major: 11, minor: 7, patch: 0 }));
+		if (!created) return;
+		await client.query('create table mdb_documents (id serial primary key, title varchar(32) not null)');
+
+		const db = drizzle({ connection: connectionConfig(client.database), relations });
+		try {
+			await db.insert(documents).values({ title: 'manual' });
+			// Numbers a 32-bit float holds exactly, and three it does not
+			const wide = new Array(100).fill(0).map((_, i) => i / 4 - 10);
+			const rows = [
+				{ id: 1, documentId: 1, embedding: [1, 2.5, -3], wide },
+				{ id: 2, documentId: 1, embedding: [0.1, 0.2, 0.3].map(Math.fround), wide: null },
+			];
+			expect(
+				await db.insert(chunks).values([
+					{ documentId: 1, embedding: [1, 2.5, -3], wide },
+					{ documentId: 1, embedding: [0.1, 0.2, 0.3] },
+				]).returning(),
+			).toStrictEqual(rows);
+
+			// Text protocol, binary protocol, and inside the JSON of a relational query: the same numbers
+			const all = db.select().from(chunks).orderBy(chunks.id);
+			expect(await all).toStrictEqual(rows);
+			expect(await all.prepare().execute()).toStrictEqual(rows);
+			expect(await db.query.documents.findMany({ with: { chunks: { orderBy: { id: 'asc' } } } }))
+				.toStrictEqual([{ id: 1, title: 'manual', chunks: rows }]);
+
+			// A vector is a parameter like another: compared, and given to the functions of the server
+			const nearest = db.select({ id: chunks.id }).from(chunks)
+				.orderBy(sql`vec_distance_euclidean(${chunks.embedding}, ${sql.placeholder('to')})`).limit(1);
+			expect(await db.select({ id: chunks.id }).from(chunks).where(eq(chunks.embedding, [0.1, 0.2, 0.3])))
+				.toStrictEqual([{ id: 2 }]);
+			expect(await nearest.execute({ to: chunks.embedding.mapToDriverValue([0, 0, 0]) })).toStrictEqual([{ id: 2 }]);
+			expect(await nearest.prepare().execute({ to: chunks.embedding.mapToDriverValue([1, 2, -3]) }))
+				.toStrictEqual([{ id: 1 }]);
+			expect(
+				await db.select({ id: chunks.id }).from(chunks)
+					.orderBy(sql`vec_distance_cosine(${chunks.embedding}, ${sql.param([1, 2, -3], chunks.embedding)})`).limit(1),
+			).toStrictEqual([{ id: 1 }]);
+		} finally {
+			await db.$client.end();
+		}
+	});
+
+	test('xmltype column', async ({ db: mysqlDb, client }) => {
+		const db = mariadbOf(mysqlDb);
+		const feeds = mariadbTable('mdb_feeds', (t) => ({ id: t.serial('id').primaryKey(), body: t.xmltype('body') }));
+		expect(feeds.body.getSQLType()).toBe('xmltype');
+
+		const created = await client.query('create table mdb_feeds (id serial primary key, body xmltype)')
+			.then(() => true, () => false);
+		expect(created).toBe(isMariaDbVersionAtLeast(dialectOf(db).serverVersion, { major: 12, minor: 3, patch: 0 }));
+		if (!created) return;
+
+		const rows = [{ id: 1, body: '<feed><title>News</title></feed>' }, { id: 2, body: null }];
+		expect(await db.insert(feeds).values([{ body: rows[0]!.body }, {}]).returning()).toStrictEqual(rows);
+		const all = db.select().from(feeds).orderBy(feeds.id);
+		expect(await all).toStrictEqual(rows);
+		expect(await all.prepare().execute()).toStrictEqual(rows);
+		expect(
+			await db.select({ title: sql<string>`extractvalue(${feeds.body}, '/feed/title')` }).from(feeds)
+				.where(eq(feeds.id, 1)),
+		).toStrictEqual([{ title: 'News' }]);
 	});
 
 	test('relations: more than 1 MiB is read whole, a result the server cut is an error', async ({ client }) => {

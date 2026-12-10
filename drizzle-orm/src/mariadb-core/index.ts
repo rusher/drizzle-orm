@@ -23,6 +23,8 @@ export * from '~/mysql-core/view.ts';
 
 export * from './aliases.ts';
 export * from './casing.ts';
+export * from './codecs.ts';
+export * from './columns/index.ts';
 export * from './db.ts';
 export * from './dialect.ts';
 export * from './functions.ts';
