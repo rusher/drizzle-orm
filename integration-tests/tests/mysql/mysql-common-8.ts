@@ -1031,6 +1031,9 @@ export function tests(test: Test, exclude: Set<string> = new Set<string>([])) {
 			const { updatedAt, ...rest } = getTableColumns(usersOnUpdate);
 			const initial = await db.select({ updatedAt }).from(usersOnUpdate);
 
+			// `updated_at` has millisecond precision: the update must not be built in the millisecond of the insert
+			await new Promise((resolve) => setTimeout(resolve, 5));
+
 			await db
 				.update(usersOnUpdate)
 				.set({ name: 'Angel', uppercaseName: null })
