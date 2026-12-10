@@ -21,7 +21,8 @@ import { MySqlAsyncSelectBase, type MySqlAsyncSelectBuilder } from './select.ts'
 import type { MySqlAsyncSession, MySqlAsyncTransaction } from './session.ts';
 import { MySqlAsyncUpdateBase, type MySqlAsyncUpdateHKT } from './update.ts';
 
-const mysqlAsyncBuilders: MySqlDatabaseBuilders = {
+/** @internal */
+export const mysqlAsyncBuilders: MySqlDatabaseBuilders = {
 	select: MySqlAsyncSelectBase,
 	insert: MySqlAsyncInsertBase,
 	update: MySqlAsyncUpdateBase,
@@ -315,8 +316,10 @@ export class MySqlAsyncDatabase<
 		/** @internal */
 		session: MySqlAsyncSession<any, any>,
 		relations: TRelations,
+		/** @internal Builders of a dialect built on this one, the async runtime's by default */
+		builders: MySqlDatabaseBuilders = mysqlAsyncBuilders,
 	) {
-		super(mysqlAsyncBuilders, dialect, session, relations);
+		super(builders, dialect, session, relations);
 	}
 
 	transaction<T>(

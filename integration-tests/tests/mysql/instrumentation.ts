@@ -1,4 +1,4 @@
-import { createProvider, requireEnv } from '@drizzle/test-utils';
+import { composeHint, createProvider, requireEnv } from '@drizzle/test-utils';
 import { Client } from '@planetscale/database';
 import { connect, type Connection } from '@tidbcloud/serverless';
 import {
@@ -9,6 +9,7 @@ import {
 	RelationsBuilder,
 	RelationsBuilderConfig,
 } from 'drizzle-orm';
+import { drizzle as mariadbDrizzle, mariadbInitSql } from 'drizzle-orm/mariadb';
 import type { MySqlAsyncDatabase, MySqlSchema, MySqlTable, MySqlView } from 'drizzle-orm/mysql-core';
 import { drizzle as proxyDrizzle, RemoteCallback } from 'drizzle-orm/mysql-proxy';
 import type { AnyMySql2Connection } from 'drizzle-orm/mysql2';
@@ -18,6 +19,7 @@ import { mysql2Codecs } from 'drizzle-orm/mysql2/codecs';
 import { drizzle as psDrizzle } from 'drizzle-orm/planetscale-serverless';
 import { drizzle as drizzleTidb } from 'drizzle-orm/tidb-serverless';
 import { type FunctionsVersioning, type InferCallbackType, seed } from 'drizzle-seed';
+import * as mariadb from 'mariadb';
 import { createConnection } from 'mysql2/promise';
 import type * as mysql from 'mysql2/promise';
 import { test as base } from 'vitest';
@@ -131,8 +133,18 @@ const createProxyHandler = (client: mysql.Connection) => {
 	};
 	return proxyHandler;
 };
+/** `MARIADB_CONNECTION_STRING` in the `mariadb://` form the MariaDB connector takes, with more options (`a=b`) */
+export const mariadbConnectionString = (...options: string[]) =>
+	options.reduce(
+		(url, option) => `${url}${url.includes('?') ? '&' : '?'}${option}`,
+		requireEnv('MARIADB_CONNECTION_STRING', composeHint('mariadb')).replace(/^mysql:/, 'mariadb:'),
+	);
+
+/** Connection string option for the init SQL of the pools drizzle creates, which it asks of a client it is given */
+export const mariadbInitSqlOption = `initSql=${encodeURIComponent(mariadbInitSql)}`;
+
 type MySqlTestClient = {
-	client: AnyMySql2Connection | Client | Connection;
+	client: AnyMySql2Connection | Client | Connection | mariadb.Connection;
 	query: (sql: string, params?: any[]) => Promise<any[]>;
 	batch: (statements: string[]) => Promise<void>;
 	/** A second independent connection to the same database, for transaction tests (MySQL only) */
@@ -141,7 +153,7 @@ type MySqlTestClient = {
 	database?: string;
 };
 
-const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy') => {
+const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy' | 'mariadb') => {
 	return base.extend<
 		{
 			/** Hands out a test's connection: on MySQL each one to a database of its own, for concurrent tests. */
@@ -172,34 +184,56 @@ const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy') =
 		clients: [
 			// oxlint-disable-next-line
 			async ({}, use) => {
-				if (vendor === 'mysql' || vendor === 'mysql-proxy') {
+				if (vendor === 'mysql' || vendor === 'mysql-proxy' || vendor === 'mariadb') {
 					// A connection and a database for each test that runs at once (vitest's maxConcurrency, 5): one
 					// connection runs one query at a time, so concurrent tests sharing one ran one after another.
-					const envurl = requireEnv('MYSQL_CONNECTION_STRING');
+					const open = vendor === 'mariadb'
+						? async (multipleStatements: boolean) => {
+							const client = await mariadb.createConnection(
+								mariadbConnectionString(mariadbInitSqlOption, `multipleStatements=${multipleStatements}`),
+							);
+							return {
+								client,
+								query: async (sql: string, params: any[] = []) => await client.query(sql, params) as any[],
+								close: () => client.end(),
+							};
+						}
+						: async (multipleStatements: boolean) => {
+							const client = await createConnection({
+								uri: requireEnv('MYSQL_CONNECTION_STRING'),
+								supportBigNumbers: true,
+								multipleStatements,
+							});
+							await client.connect();
+							return {
+								client,
+								query: async (sql: string, params: any[] = []) => (await client.query(sql, params))[0] as any[],
+								close: async () => {
+									await client.end();
+									client.destroy();
+								},
+							};
+						};
+
 					const items = await Promise.all([0, 1, 2, 3, 4].map(async (i) => {
 						const database = `drizzle_c${i}`;
-						const client = await createConnection({ uri: envurl, supportBigNumbers: true, multipleStatements: true });
-						await client.connect();
-						await client.query(`drop database if exists ${database}; create database ${database}; use ${database};`);
+						const main = await open(true);
+						await main.query(`drop database if exists ${database}; create database ${database}; use ${database};`);
 						// A second independent connection to the same database, for transaction tests.
-						const peer = await createConnection({ uri: envurl, supportBigNumbers: true });
-						await peer.connect();
+						const peer = await open(false);
 						await peer.query(`use ${database};`);
 
 						const item: MySqlTestClient & { database: string; close: () => Promise<void> } = {
-							client,
+							client: main.client,
 							database,
-							query: async (sql: string, params: any[] = []) => (await client.query(sql, params))[0] as any[],
+							query: main.query,
 							batch: async (statements: string[]) => {
-								await client.query(statements.map((x) => x.endsWith(';') ? x : `${x};`).join('\n'));
+								await main.query(statements.map((x) => x.endsWith(';') ? x : `${x};`).join('\n'));
 							},
-							peer: vendor === 'mysql'
-								? { query: async (sql: string) => (await peer.query(sql))[0] as any[] }
-								: undefined,
+							peer: vendor === 'mysql-proxy' ? undefined : { query: peer.query },
 							close: async () => {
-								await peer.end();
-								await client.end();
-								client.destroy();
+								await peer.close();
+								await main.close();
 							},
 						};
 						return item;
@@ -213,7 +247,7 @@ const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy') =
 								...item,
 								// A test may have switched the connection to another database (`use drizzle1`).
 								release: async () => {
-									await (item.client as mysql.Connection).query(`use ${item.database};`).catch(() => {});
+									await item.query(`use ${item.database};`).catch(() => {});
 									item.release();
 								},
 							};
@@ -313,6 +347,8 @@ const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy') =
 			async ({ client }, use) => {
 				const db = vendor === 'mysql'
 					? mysql2Drizzle({ client: client.client as AnyMySql2Connection, relations })
+					: vendor === 'mariadb'
+					? mariadbDrizzle({ client: client.client as mariadb.Connection, relations })
 					: vendor === 'tidb'
 					? drizzleTidb({ client: client.client as Connection, relations })
 					: vendor === 'planetscale'
@@ -342,6 +378,9 @@ const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy') =
 
 					if (vendor === 'mysql') {
 						return mysql2Drizzle({ client: client.client as any, relations, jit, paramsInErrors });
+					}
+					if (vendor === 'mariadb') {
+						return mariadbDrizzle({ client: client.client as any, relations, jit, paramsInErrors });
 					}
 					if (vendor === 'tidb') {
 						return drizzleTidb({ client: client.client as any, relations, jit, paramsInErrors });
@@ -390,6 +429,7 @@ const prepareTest = (vendor: 'mysql' | 'planetscale' | 'tidb' | 'mysql-proxy') =
 };
 
 export const mysqlTest = prepareTest('mysql');
+export const mariadbTest = prepareTest('mariadb');
 export const planetscaleTest = prepareTest('planetscale');
 export const tidbTest = prepareTest('tidb');
 export const proxyTest = prepareTest('mysql-proxy').extend<

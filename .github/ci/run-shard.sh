@@ -28,6 +28,7 @@ cd "$(dirname "$0")/../../integration-tests"
 : "${PG16_URL:=postgres://postgres:postgres@$(drizzle_addr postgres16 postgres 5432 "$DRIZZLE_PORT_POSTGRES16")/drizzle}"
 : "${POSTGIS_URL:=postgres://postgres:postgres@$(drizzle_addr postgres-postgis postgres-postgis 5432 "$DRIZZLE_PORT_POSTGIS")/${DRIZZLE_TEST_DB_PREFIX}drizzle}"
 : "${MYSQL_CONNECTION_STRING:=mysql://root:mysql@$(drizzle_addr mysql mysql 3306 "$DRIZZLE_PORT_MYSQL")/drizzle}"
+: "${MARIADB_CONNECTION_STRING:=mysql://root:mariadb@$(drizzle_addr mariadb mariadb 3306 "$DRIZZLE_PORT_MARIADB")/drizzle}"
 # compose/planetscale.yml's simulator; is-config.test.ts (int:other) only builds a client from it.
 : "${PLANETSCALE_CONNECTION_STRING:=http://root:planetscale@$(drizzle_addr planetscale planetscale-mysql 3900 "$DRIZZLE_PORT_PLANETSCALE")}"
 # In memory, as in local runs: a database file costs an fsync per write, which on a runner whose work folder is a
@@ -40,7 +41,8 @@ cd "$(dirname "$0")/../../integration-tests"
 # values such as 9999-12-31T23:59:59.997Z out of the type's range on a machine ahead of UTC.
 export TZ=UTC
 export PG_CONNECTION_STRING PG_HTTP_GATEWAY_URL PG_VECTOR_CONNECTION_STRING PG_POSTGIS_CONNECTION_STRING \
-	PG18_URL PG17_URL PG16_URL POSTGIS_URL MYSQL_CONNECTION_STRING PLANETSCALE_CONNECTION_STRING LIBSQL_URL \
+	PG18_URL PG17_URL PG16_URL POSTGIS_URL MYSQL_CONNECTION_STRING MARIADB_CONNECTION_STRING \
+	PLANETSCALE_CONNECTION_STRING LIBSQL_URL \
 	COCKROACH_CONNECTION_STRING MSSQL_CONNECTION_STRING TEST_CONFIG_PATH_PREFIX
 
 # Per-job hosted databases (scripts/ci-databases.ts create) write their connection strings here.
@@ -67,6 +69,18 @@ run_shard() {
 				pnpm --stream test:neon
 			;;
 		int:mysql) pnpm --stream test:mysql ;;
+		# On the release of the job's MariaDB server (compose/mariadb.yml), then on each other release the MariaDB
+		# dialect generates SQL for: the server is started again on the same port with MARIADB_VERSION. The address
+		# is read again, as on CI it is the container's own.
+		int:mariadb)
+			pnpm --stream test:mariadb
+			local version
+			for version in ${MARIADB_OTHER_VERSIONS-10.11 11.4 12.3 13.1}; do
+				(cd .. && MARIADB_VERSION="$version" bash compose/dockers.sh up mariadb)
+				MARIADB_CONNECTION_STRING="mysql://root:mariadb@$(drizzle_addr mariadb mariadb 3306 "$DRIZZLE_PORT_MARIADB")/drizzle" \
+					pnpm --stream test:mariadb
+			done
+			;;
 		int:tidb) if external; then pnpm --stream vitest --reporter=verbose --silent=false tests/mysql/tidb; fi ;;
 		# Against this job's own PlanetScale HTTP API simulator over MySQL (compose/planetscale.yml).
 		int:planetscale)

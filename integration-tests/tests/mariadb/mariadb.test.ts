@@ -1,0 +1,561 @@
+import 'dotenv/config';
+import { count, defineRelations, eq, gt, sql } from 'drizzle-orm';
+import { drizzle, mariadbInitSql } from 'drizzle-orm/mariadb';
+import {
+	bigint,
+	boolean,
+	datetime,
+	decimal,
+	int,
+	json,
+	type MariaDbDialect,
+	mariadbTable,
+	parseMariaDbVersion,
+	serial,
+	text,
+	varchar,
+} from 'drizzle-orm/mariadb-core';
+import { migrate } from 'drizzle-orm/mariadb/migrator';
+import * as mariadb from 'mariadb';
+import { describe, expect, vi } from 'vitest';
+import { mariadbConnectionString, mariadbInitSqlOption, mariadbTest as test } from '../mysql/instrumentation';
+import { tests } from '../mysql/mysql-common';
+import { createOrdersTable, createUserTable, usersMigratorTable } from '../mysql/schema2';
+import { allTypesWithReplacementsSkips, allTypesWithReplacementsTests } from '../mysql/unsupported-types';
+
+const skips = new Set([
+	...allTypesWithReplacementsSkips,
+	// A result nothing maps comes in the connector's own format, not as mysql2's `[result, fields]`:
+	// 'statements resolve to the result of the connector' and the three tests after it
+	'delete with returning all fields',
+	'delete with returning partial',
+	'insert+update+delete returning sql',
+	'insert many with returning',
+	'insert via db.execute + select via db.execute',
+	'insert via db.execute w/ query builder',
+	'update with returning all fields + partial',
+	'update with returning partial',
+	'transaction',
+	'transaction with options (set isolationLevel)',
+	'mySchema :: delete returning sql',
+	'mySchema :: delete with returning all fields',
+	'mySchema :: insert returning sql',
+	'mySchema :: update with returning partial',
+	// MariaDB has no lateral joins: 'lateral joins are refused'
+	'left join (lateral)',
+	'inner join (lateral)',
+	'cross join (lateral)',
+	'Mappers - JsonObject: joined subquery',
+	'Mappers - JsonObject: joined subquery - Jit mappers',
+	// A shared lock is `lock in share mode`: 'select for ...: locking clauses of MariaDB'
+	'select for ...',
+	// Needs MariaDB 12.3.1: 'with ... update and with ... delete need MariaDB 12.3.1'
+	'with ... delete',
+	'with ... update',
+]);
+
+const dialectOf = (db: unknown) => (db as { dialect: MariaDbDialect }).dialect;
+
+const one = (db: { select: (fields: any) => any }): Promise<{ one: number }[]> =>
+	db.select({ one: sql<number>`1` }).from(sql`dual`);
+
+/** Options of a connection to a database of the test server, without its init SQL */
+const connectionConfig = (database?: string): mariadb.ConnectionConfig => {
+	const url = new URL(mariadbConnectionString());
+	return {
+		host: url.hostname,
+		port: Number(url.port),
+		user: url.username,
+		password: url.password,
+		database: database ?? url.pathname.slice(1),
+	};
+};
+
+/** A pool of one connection, and a second connection to kill that one with */
+const poolOfOne = async () => {
+	const admin = await mariadb.createConnection(mariadbConnectionString());
+	const pool = mariadb.createPool(mariadbConnectionString('connectionLimit=1', mariadbInitSqlOption));
+	return {
+		db: drizzle({ client: pool }),
+		kill: async (connectionId: unknown) => {
+			await admin.query(`kill ${Number(connectionId)}`);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+		},
+		close: async () => {
+			await pool.end();
+			await admin.end();
+		},
+	};
+};
+
+// Bring the server up with `bash compose/dockers.sh up mariadb` and export MARIADB_CONNECTION_STRING
+describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
+	tests(test, skips);
+	allTypesWithReplacementsTests(test, { float: 1.0486 });
+
+	test('statements resolve to the result of the connector', async ({ db, push }) => {
+		const users = createUserTable('mdb_users_1');
+		await push({ users });
+
+		expect(await db.insert(users).values([{ name: 'John' }, { name: 'Jane' }]))
+			.toMatchObject({ affectedRows: 2, insertId: 1n });
+		expect(await db.update(users).set({ name: 'Jack' }).where(eq(users.name, 'John')))
+			.toMatchObject({ affectedRows: 1 });
+		expect(await db.delete(users)).toMatchObject({ affectedRows: 2 });
+	});
+
+	test('db.execute resolves to the result of the connector', async ({ db, push }) => {
+		const users = createUserTable('mdb_users_2');
+		await push({ users });
+
+		const inserted = await db.execute(
+			sql`insert into ${users} (${sql.identifier(users.name.name)}) values (${'John'})`,
+		);
+		expect(inserted).toMatchObject({ affectedRows: 1, insertId: 1n });
+
+		// Rows as the connector decodes them: `serial` is a `bigint`
+		const rows = await db.execute(sql`select id, name from ${users}`) as unknown as Record<string, unknown>[] & {
+			meta: unknown[];
+		};
+		expect([...rows]).toEqual([{ id: 1n, name: 'John' }]);
+		expect(rows.meta).toHaveLength(2);
+
+		expect(await db.execute(db.insert(users).values({ name: 'Jane' }))).toMatchObject({ affectedRows: 1 });
+	});
+
+	test('transaction', async ({ db, push }) => {
+		const users = mariadbTable('mdb_users_transactions', {
+			id: serial('id').primaryKey(),
+			balance: int('balance').notNull(),
+		});
+		const products = mariadbTable('mdb_products_transactions', {
+			id: serial('id').primaryKey(),
+			price: int('price').notNull(),
+			stock: int('stock').notNull(),
+		});
+		await push({ users, products });
+
+		const userId = Number((await db.insert(users).values({ balance: 100 })).insertId);
+		const user = await db.select().from(users).where(eq(users.id, userId)).then((rows) => rows[0]!);
+		const productId = Number((await db.insert(products).values({ price: 10, stock: 10 })).insertId);
+		const product = await db.select().from(products).where(eq(products.id, productId)).then((rows) => rows[0]!);
+
+		await db.transaction(async (tx) => {
+			await tx.update(users).set({ balance: user.balance - product.price }).where(eq(users.id, user.id));
+			await tx.update(products).set({ stock: product.stock - 1 }).where(eq(products.id, product.id));
+		});
+		expect(await db.select().from(users)).toEqual([{ id: 1, balance: 90 }]);
+
+		await db.transaction(async (tx) => {
+			await tx.update(users).set({ balance: 0 }).where(eq(users.id, user.id));
+		}, { isolationLevel: 'serializable', accessMode: 'read write' });
+		expect(await db.select().from(users)).toEqual([{ id: 1, balance: 0 }]);
+	});
+
+	test('$returningId reads the rows the server inserted', async ({ db, push, client }) => {
+		const users = mariadbTable('mdb_returning_1', {
+			id: serial('id').primaryKey(),
+			name: varchar('name', { length: 32 }).notNull().unique(),
+		});
+		await push({ users });
+
+		const query = db.insert(users).values({ name: 'John' }).$returningId();
+		expect(query.toSQL().sql).toMatch(/ returning `id`$/);
+		expect(await query).toStrictEqual([{ id: 1 }]);
+		expect(await db.insert(users).values([{ name: 'Jane' }, { name: 'Jack' }]).$returningId())
+			.toStrictEqual([{ id: 2 }, { id: 3 }]);
+
+		// Only the row that was inserted, with its own id
+		const ignored = await db.insert(users).ignore().values([{ name: 'John' }, { name: 'Jill' }]).$returningId();
+		expect(ignored).toStrictEqual(await db.select({ id: users.id }).from(users).where(eq(users.name, 'Jill')));
+
+		// Ids are not deduced from the first one: here they are 10 apart, as on a Galera cluster
+		await client.query('set session auto_increment_increment = 10');
+		try {
+			const ids = await db.insert(users).values([{ name: 'a' }, { name: 'b' }, { name: 'c' }]).$returningId();
+			expect(ids[1]!.id - ids[0]!.id).toBe(10);
+			expect(ids).toStrictEqual(
+				await db.select({ id: users.id }).from(users).where(gt(users.id, ignored[0]!.id)).orderBy(users.id),
+			);
+		} finally {
+			await client.query('set session auto_increment_increment = 1');
+		}
+	});
+
+	test('$returningId: primary key from $defaultFn', async ({ db, push }) => {
+		const keys = ['ao865jf3mcmkfkk8o5ri495z', 'dyqs529eom0iczo2efxzbcut'];
+		let next = 0;
+		const users = mariadbTable('mdb_returning_2', {
+			id: varchar('id', { length: 32 }).primaryKey().$defaultFn(() => keys[next++]!),
+			name: text('name').notNull(),
+		});
+		await push({ users });
+
+		expect(await db.insert(users).values([{ name: 'John' }, { name: 'Jane' }]).$returningId())
+			.toStrictEqual([{ id: keys[0] }, { id: keys[1] }]);
+	});
+
+	test('lateral joins are refused', async ({ db }) => {
+		const users = createUserTable('mdb_users_3');
+		const sq = db.select().from(users).as('sq');
+		const message = 'MariaDB does not support lateral joins';
+
+		for (const join of ['leftJoinLateral', 'innerJoinLateral', 'crossJoinLateral'] as const) {
+			const query = (db.select().from(users)[join] as (...args: unknown[]) => any)(sq, sql`true`);
+			expect(() => query.toSQL()).toThrow(message);
+			await expect((async () => await query)()).rejects.toThrow(message);
+		}
+
+		// In a query built without the database's own select builder too
+		expect(() => db.$with('lateral').as((qb) => qb.select().from(users).crossJoinLateral(sq))).toThrow(message);
+	});
+
+	test('select for ...: locking clauses of MariaDB', async ({ db, push }) => {
+		const users = createUserTable('mdb_users_4');
+		await push({ users });
+
+		const update = db.select().from(users).for('update');
+		const share = db.select().from(users).for('share');
+		const shareSkipLocked = db.select().from(users).for('share', { skipLocked: true });
+		const updateNoWait = db.select().from(users).for('update', { noWait: true });
+
+		expect(update.toSQL().sql).toMatch(/ for update$/);
+		expect(share.toSQL().sql).toMatch(/ lock in share mode$/);
+		expect(shareSkipLocked.toSQL().sql).toMatch(/ lock in share mode skip locked$/);
+		expect(updateNoWait.toSQL().sql).toMatch(/ for update nowait$/);
+
+		for (const query of [update, share, shareSkipLocked, updateNoWait]) expect(await query).toEqual([]);
+	});
+
+	test('with ... update and with ... delete need MariaDB 12.3.1', async ({ db, push, client }) => {
+		const orders = createOrdersTable('mdb_orders_1');
+		await push({ orders });
+		await db.insert(orders).values([
+			{ region: 'Europe', product: 'A', amount: 10, quantity: 1 },
+			{ region: 'Europe', product: 'B', amount: 30, quantity: 3 },
+			{ region: 'US', product: 'A', amount: 50, quantity: 5 },
+		]);
+
+		const average = db.$with('average_amount').as(
+			db.select({ value: sql`avg(${orders.amount})`.as('value') }).from(orders),
+		);
+		const aboveAverage = gt(orders.amount, sql`(select * from ${average})`);
+		const update = () => db.with(average).update(orders).set({ quantity: 0 }).where(aboveAverage);
+		const remove = () => db.with(average).delete(orders).where(aboveAverage);
+
+		// What the server itself does is what the dialect has to know about its version
+		const serverSupportsIt = await client
+			.query('with a as (select 1 as x) update mdb_orders_1 set quantity = quantity where id in (select x from a)')
+			.then(() => true, () => false);
+		expect(dialectOf(db).supports('cteInUpdateDelete')).toBe(serverSupportsIt);
+
+		if (!serverSupportsIt) {
+			const message = /requires MariaDB 12\.3\.1 or later, the server version is \d+\.\d+\.\d+$/;
+			expect(() => update().toSQL()).toThrow(message);
+			expect(() => remove().toSQL()).toThrow(message);
+			await expect((async () => await update())()).rejects.toThrow(message);
+			return;
+		}
+
+		await update();
+		expect(await db.select({ id: orders.id, quantity: orders.quantity }).from(orders).orderBy(orders.id))
+			.toEqual([{ id: 1, quantity: 1 }, { id: 2, quantity: 3 }, { id: 3, quantity: 0 }]);
+		await remove();
+		expect(await db.select({ id: orders.id }).from(orders).orderBy(orders.id)).toEqual([{ id: 1 }, { id: 2 }]);
+	});
+
+	test('server version: known at once for a connection, on first query for a pool', async ({ db }) => {
+		const rows = await db.execute(sql`select version() as version`) as unknown as { version: string }[];
+		const serverVersion = parseMariaDbVersion(rows[0]!.version);
+
+		// The fixture's client is a connection
+		expect(dialectOf(db).serverVersion).toEqual(serverVersion);
+
+		const pool = mariadb.createPool(mariadbConnectionString(mariadbInitSqlOption));
+		try {
+			const pooled = drizzle({ client: pool });
+			expect(dialectOf(pooled).isServerVersionKnown).toBe(false);
+			expect(await one(pooled)).toEqual([{ one: 1 }]);
+			expect(dialectOf(pooled).isServerVersionKnown).toBe(true);
+			expect(dialectOf(pooled).serverVersion).toEqual(serverVersion);
+
+			// A configured version is used as it is, whatever the server is
+			const configured = drizzle({ client: pool, serverVersion: '10.11.2' });
+			expect(dialectOf(configured).isServerVersionKnown).toBe(true);
+			await one(configured);
+			expect(dialectOf(configured).serverVersion).toEqual({ major: 10, minor: 11, patch: 2 });
+			expect(dialectOf(drizzle({ client: pool, serverVersion: '99.0.0' })).supports('cteInUpdateDelete')).toBe(true);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	test.skipIf(!process.env['MYSQL_CONNECTION_STRING'])('a MySQL server is refused', async () => {
+		const url = new URL(process.env['MYSQL_CONNECTION_STRING']!.replace(/^mysql:/, 'mariadb:'));
+		url.searchParams.set('allowPublicKeyRetrieval', 'true');
+		const pool = mariadb.createPool(url.href);
+		try {
+			await expect(one(drizzle({ client: pool }))).rejects.toThrow(
+				/^drizzle-orm\/mariadb needs a MariaDB server, this one reports ".+": use drizzle-orm\/mysql2 for MySQL$/,
+			);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	test('pools drizzle creates raise group_concat_max_len, next to the init SQL they are given', async () => {
+		const isRaised = sql`select @@group_concat_max_len = @@max_allowed_packet as raised, @mdb_own as own`;
+
+		const fromUrl = drizzle(mariadbConnectionString());
+		try {
+			expect(await fromUrl.execute(isRaised)).toMatchObject([{ raised: 1, own: null }]);
+		} finally {
+			await fromUrl.$client.end();
+		}
+
+		const fromConfig = drizzle({ connection: { ...connectionConfig(), initSql: 'set @mdb_own = 7' } });
+		try {
+			expect(await fromConfig.execute(isRaised)).toMatchObject([{ raised: 1, own: 7n }]);
+		} finally {
+			await fromConfig.$client.end();
+		}
+	});
+
+	test('a client without the init SQL is warned about once', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const plain = mariadb.createPool(mariadbConnectionString());
+		const prepared = mariadb.createPool(mariadbConnectionString(mariadbInitSqlOption));
+		try {
+			const db = drizzle({ client: plain });
+			await one(db);
+			await one(db);
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0]![0]).toContain(`Add "${mariadbInitSql}" to the \`initSql\` option`);
+
+			await one(drizzle({ client: prepared }));
+			expect(warn).toHaveBeenCalledTimes(1);
+		} finally {
+			warn.mockRestore();
+			await plain.end();
+			await prepared.end();
+		}
+	});
+
+	test('relations: more than 1 MiB is read whole, a result the server cut is an error', async ({ client }) => {
+		const users = mariadbTable('mdb_big_users', { id: serial('id').primaryKey(), name: text('name').notNull() });
+		const posts = mariadbTable('mdb_big_posts', {
+			id: serial('id').primaryKey(),
+			userId: bigint('user_id', { mode: 'number', unsigned: true }).notNull(),
+			content: text('content').notNull(),
+		});
+		const relations = defineRelations({ users, posts }, (r) => ({
+			users: { posts: r.many.posts({ from: r.users.id, to: r.posts.userId }) },
+		}));
+
+		const config = connectionConfig(client.database);
+		await client.query('create table mdb_big_users (id serial primary key, name text not null)');
+		await client.query(
+			'create table mdb_big_posts (id serial primary key, user_id bigint unsigned not null, content text not null)',
+		);
+		await client.query("insert into mdb_big_users (name) values ('John')");
+		// 300 posts of 8 kB: 2.4 MB in one `json_arrayagg()`
+		await client.query("insert into mdb_big_posts (user_id, content) select 1, repeat('x', 8000) from seq_1_to_300");
+
+		const db = drizzle({ connection: config, relations });
+		try {
+			const user = await db.query.users.findFirst({ with: { posts: true } });
+			expect(user!.posts).toHaveLength(300);
+			expect(user!.posts.every((post) => post.content.length === 8000)).toBe(true);
+		} finally {
+			await db.$client.end();
+		}
+
+		// A client of the user's own that keeps the server's default limit: the query fails, the process goes on
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const pool = mariadb.createPool(config);
+		try {
+			await expect(drizzle({ client: pool, relations }).query.users.findFirst({ with: { posts: true } })).rejects
+				.toMatchObject({ cause: { code: 'ER_PARSING_JSON' } });
+			expect(warn).toHaveBeenCalledTimes(1);
+		} finally {
+			warn.mockRestore();
+			await pool.end();
+		}
+	});
+
+	test('rows are decoded the same in both protocols, whatever the options of the client', async ({ client }) => {
+		const types = mariadbTable('mdb_types', {
+			id: serial('id').primaryKey(),
+			big: bigint('big', { mode: 'bigint' }).notNull(),
+			price: decimal('price', { precision: 20, scale: 4 }).notNull(),
+			at: datetime('at', { fsp: 3 }).notNull(),
+			ok: boolean('ok').notNull(),
+			data: json('data').$type<{ a: number[] }>(),
+			name: varchar('name', { length: 16 }),
+		});
+		const row = {
+			id: 1,
+			big: 9223372036854775807n,
+			price: '1234567890123456.7890',
+			at: new Date('2025-03-12T01:32:41.623Z'),
+			ok: true,
+			data: { a: [1, 2] },
+			name: null,
+		};
+
+		await client.query(
+			'create table mdb_types (id serial primary key, big bigint not null, price decimal(20,4) not null, '
+				+ 'at datetime(3) not null, ok boolean not null, data json, name varchar(16), '
+				+ "tags set('a', 'b', 'c') not null default 'a,c')",
+		);
+
+		for (
+			const options of [
+				{},
+				{
+					bigIntAsNumber: true,
+					decimalAsNumber: true,
+					checkNumberRange: true,
+					supportBigNumbers: true,
+					bigNumberStrings: true,
+					dateStrings: true,
+					autoJsonMap: false,
+					jsonStrings: true,
+					setAsString: false,
+					rowsAsArray: true,
+					metaAsArray: true,
+					timezone: '+05:00',
+					typeCast: () => 'cast',
+				},
+			]
+		) {
+			const connection = await mariadb.createConnection({
+				...connectionConfig(client.database),
+				initSql: mariadbInitSql,
+				...options,
+			});
+			try {
+				const db = drizzle({ client: connection });
+				await db.delete(types);
+				await db.insert(types).values(row);
+
+				expect(await db.select().from(types)).toStrictEqual([row]);
+				expect(await db.select().from(types).where(eq(types.id, sql.placeholder('id'))).prepare().execute({ id: 1 }))
+					.toStrictEqual([row]);
+				// No column to tell how to decode these: an integer as a number while it is exact, as text beyond
+				expect(
+					await db.select({
+						count: sql`count(*)`,
+						exact: sql`cast(9007199254740991 as unsigned)`,
+						beyond: sql`cast(9007199254740993 as unsigned)`,
+						sum: sql`sum(${types.price})`,
+						json: sql`json_object('id', ${types.id})`,
+						set: sql`tags`,
+					}).from(types),
+				).toStrictEqual([{
+					count: 1,
+					exact: 9007199254740991,
+					beyond: '9007199254740993',
+					sum: '1234567890123456.7890',
+					json: { id: 1 },
+					set: 'a,c',
+				}]);
+			} finally {
+				await connection.end();
+			}
+		}
+	});
+
+	test('.prepare() runs as a server-side prepared statement', async ({ db, push, client }) => {
+		const users = createUserTable('mdb_users_5');
+		await push({ users });
+		await db.insert(users).values([{ name: 'John', jsonb: ['a'] }, { name: 'Jane' }]);
+
+		const executions = async () => Number((await client.query("show session status like 'Com_stmt_execute'"))[0].Value);
+		const before = await executions();
+
+		const prepared = db.select().from(users).where(eq(users.id, sql.placeholder('id'))).limit(sql.placeholder('limit'))
+			.prepare();
+		const john = await prepared.execute({ id: 1, limit: 1 });
+		expect(await prepared.execute({ id: 2, limit: 1 })).toMatchObject([{ id: 2, name: 'Jane', jsonb: null }]);
+		expect(await executions() - before).toBe(2);
+
+		// The same row, read without preparing: no statement is executed on the server for it
+		expect(await db.select().from(users).where(eq(users.id, 1)).limit(1)).toStrictEqual(john);
+		expect(john).toMatchObject([{ id: 1, name: 'John', verified: false, jsonb: ['a'] }]);
+		expect(await executions() - before).toBe(2);
+	});
+
+	test('iterator reads every row, and stopping early leaves the connection free', async ({ db }) => {
+		const numbers = () => db.select({ n: sql<number>`seq` }).from(sql`seq_1_to_50000`).iterator();
+
+		let read = 0;
+		let sum = 0;
+		for await (const row of numbers()) {
+			read++;
+			sum += row.n;
+		}
+		expect(read).toBe(50000);
+		expect(sum).toBe(50000 * 50001 / 2);
+
+		read = 0;
+		for await (const _ of numbers()) {
+			if (++read === 3) break;
+		}
+		expect(read).toBe(3);
+		expect(await db.select({ n: count() }).from(sql`seq_1_to_3`)).toEqual([{ n: 3 }]);
+	});
+
+	test('iterator rejects when the connection is dropped mid-stream', async () => {
+		const { db, kill, close } = await poolOfOne();
+		try {
+			const iterator = db.select({ id: sql<number>`connection_id()`.as('id') })
+				.from(sql`seq_1_to_3000000 t`)
+				.iterator();
+
+			let rows = 0;
+			await expect((async () => {
+				for await (const row of iterator) {
+					if (rows++ === 0) await kill(row.id);
+				}
+			})()).rejects.toMatchObject({ cause: { fatal: true } });
+			expect(rows).toBeLessThan(3000000);
+
+			// The broken connection was discarded, the pool hands out a working one
+			expect(await one(db)).toEqual([{ one: 1 }]);
+		} finally {
+			await close();
+		}
+	});
+
+	test('transaction rejects with the original error when the connection is dropped', async () => {
+		const { db, kill, close } = await poolOfOne();
+		try {
+			// The failure of the query, not the one of the rollback attempted on a dead connection
+			await expect(db.transaction(async (tx) => {
+				const rows = await tx.execute(sql`select connection_id() as id`) as unknown as { id: bigint }[];
+				await kill(rows[0]!.id);
+				await tx.execute(sql`select 1`);
+			})).rejects.toMatchObject({ query: 'select 1' });
+
+			expect(await one(db)).toEqual([{ one: 1 }]);
+		} finally {
+			await close();
+		}
+	});
+
+	test('migrator', async ({ db }) => {
+		await db.execute(sql`drop table if exists ${sql.identifier('__drizzle_migrations')}`);
+		await db.execute(sql`drop table if exists ${usersMigratorTable}`);
+		await db.execute(sql`drop table if exists ${sql.identifier('cities_migration')}`);
+		await db.execute(sql`drop table if exists ${sql.identifier('users_migration')}`);
+
+		// The migration of `drizzle2/mysql` in MariaDB's syntax: `serial` cannot be followed by `auto_increment`
+		await migrate(db as any, { migrationsFolder: './drizzle2/mariadb' });
+		// Applied migrations are not run again
+		await migrate(db as any, { migrationsFolder: './drizzle2/mariadb' });
+
+		await db.insert(usersMigratorTable).values({ name: 'John', email: 'email' });
+		expect(await db.select().from(usersMigratorTable)).toEqual([{ id: 1, name: 'John', email: 'email' }]);
+	});
+});

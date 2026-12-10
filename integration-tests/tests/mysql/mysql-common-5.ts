@@ -47,7 +47,7 @@ export function tests(test: Test, exclude: Set<string> = new Set<string>([])) {
 						create table \`mySchema\`.\`users2\` (
 							\`id\` serial primary key,
 							\`name\` text not null,
-							\`city_id\` int references \`mySchema\`.\`cities\`(\`id\`)
+							\`city_id\` bigint unsigned references \`mySchema\`.\`cities\`(\`id\`)
 						)
 					`,
 			);
@@ -210,7 +210,9 @@ export function tests(test: Test, exclude: Set<string> = new Set<string>([])) {
 			const result = await db.select({ name: usersMySchemaTable.name }).from(usersMySchemaTable)
 				.groupBy(usersMySchemaTable.name);
 
-			expect(result).toEqual([{ name: 'John' }, { name: 'Jane' }]);
+			// Groups come in no set order: MariaDB returns them sorted
+			expect(result).toHaveLength(2);
+			expect(result).toEqual(expect.arrayContaining([{ name: 'John' }, { name: 'Jane' }]));
 		});
 
 		test('mySchema :: select with group by as column + sql', async ({ db }) => {

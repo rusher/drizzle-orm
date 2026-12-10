@@ -205,7 +205,7 @@ export class MySqlDialect {
 	}
 
 	/** Key of JSON object with its separator */
-	private jsonKeyChunk = memoizeStringChunk((key) => `${this.escapeString(key)}, `);
+	protected jsonKeyChunk = memoizeStringChunk((key) => `${this.escapeString(key)}, `);
 
 	buildJsonObject = (object: JsonObject, collectTo: SQLChunk[] = []): SQLChunk[] => {
 		const { selection } = object;

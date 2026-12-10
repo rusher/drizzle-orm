@@ -8,6 +8,7 @@ import { asyncMigrationRunner, asyncQueryRuntime, runAsyncProgram } from '~/runt
 import type { QueryRuntime } from '~/runtime/core.ts';
 import { fillPlaceholders, type Query, type SQL } from '~/sql/sql.ts';
 import { migrate as migrateProgram } from '~/up-migrations/mysql-program.ts';
+import type { MySqlDatabaseBuilders } from '../db.ts';
 import type { MySqlDialect } from '../dialect.ts';
 import {
 	type AnyMySqlMapper,
@@ -154,8 +155,10 @@ export abstract class MySqlAsyncTransaction<
 		session: MySqlAsyncSession,
 		protected relations: TRelations,
 		protected readonly nestedIndex: number,
+		/** @internal Builders of a dialect built on this one, the async runtime's by default */
+		builders?: MySqlDatabaseBuilders,
 	) {
-		super(dialect, session, relations);
+		super(dialect, session, relations, builders);
 	}
 
 	rollback(): never {

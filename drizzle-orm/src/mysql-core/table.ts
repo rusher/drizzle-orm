@@ -76,6 +76,8 @@ export function mysqlTableWithSchema<
 	schema: TSchemaName,
 	casing: Casing | undefined,
 	baseName = name,
+	/** Class of the table: `MySqlTable`, or the table class of a dialect built on this one */
+	tableClass: typeof MySqlTable = MySqlTable,
 ): MySqlTableWithColumns<{
 	name: TTableName;
 	schema: TSchemaName;
@@ -84,7 +86,7 @@ export function mysqlTableWithSchema<
 	isAlias: false;
 }> {
 	const casingFn = getCasingFn(casing);
-	const rawTable = new MySqlTable<{
+	const rawTable = new tableClass<{
 		name: TTableName;
 		schema: TSchemaName;
 		columns: BuildColumns<TTableName, TColumnsMap, 'mysql'>;

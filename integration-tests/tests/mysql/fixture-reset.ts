@@ -1,4 +1,8 @@
-import type { Connection } from 'mysql2/promise';
+/** The part of a mysql2 connection this needs, so that another driver's connection can be wrapped to fit */
+export interface FixtureClient {
+	query: (sql: string) => Promise<unknown>;
+	escape: (value: any) => string;
+}
 
 /**
  * Keeps a test file's fixture between tests instead of rebuilding it before each one: a MySQL DROP or CREATE
@@ -8,14 +12,17 @@ import type { Connection } from 'mysql2/promise';
  * a test changed or dropped (its columns, indexes, foreign keys or definition differ) makes it call `create`, which
  * must build the fixture from scratch, as the per-test setup used to.
  */
-export const fixtureReset = (client: Connection, schemas: string[], create: () => Promise<void>) => {
+export const fixtureReset = (client: FixtureClient, schemas: string[], create: () => Promise<void>) => {
 	let snapshot: Map<string, string> | undefined;
 
 	const inSchemas = schemas.map((schema) => (schema === '' ? 'database()' : client.escape(schema))).join(', ');
 	// One row per table or view, with a hash of its definition. Statistics are read fresh: information_schema
 	// otherwise caches auto_increment for a day.
 	const objects = async () => {
-		await client.query('set session information_schema_stats_expiry = 0');
+		// MariaDB reads them fresh anyway and has no such variable (errno 1193)
+		await client.query('set session information_schema_stats_expiry = 0').catch((e) => {
+			if (e?.errno !== 1193) throw e;
+		});
 		const [rows] = await client.query(`
 			select t.table_schema as s, t.table_name as n, t.table_type as k, t.auto_increment as ai, md5(concat_ws('#',
 				(select group_concat(concat_ws('|', column_name, column_type, is_nullable, coalesce(column_default, ''), extra)
@@ -31,8 +38,8 @@ export const fixtureReset = (client: Connection, schemas: string[], create: () =
 					where v.table_schema = t.table_schema and v.table_name = t.table_name)
 			)) as h
 			from information_schema.tables t where t.table_schema in (${inSchemas})
-		`);
-		return (rows as { s: string; n: string; k: string; ai: number | null; h: string }[]).map((r) => ({
+		`) as [unknown];
+		return (rows as { s: string; n: string; k: string; ai: number | bigint | null; h: string }[]).map((r) => ({
 			...r,
 			name: `\`${r.s}\`.\`${r.n}\``,
 		}));
