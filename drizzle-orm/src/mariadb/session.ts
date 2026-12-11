@@ -68,6 +68,8 @@ const decodedRowsOptions = (sql: string, rowsAsArray: boolean): QueryOptions => 
 	jsonStrings: false,
 	// `set` as text
 	setAsString: true,
+	// `bit(1)` as its byte, like every other `bit`
+	bitOneIsBoolean: false,
 	// What the client may have set that changes what a value or a result is
 	typeCast: undefined,
 	metaAsArray: false,

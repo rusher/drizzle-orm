@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { count, defineRelations, desc, eq, gt, is, sql } from 'drizzle-orm';
+import { count, defineRelations, desc, eq, gt, is, type SQL, sql } from 'drizzle-orm';
 import { drizzle, type MariaDbDriverDatabase, mariadbInitSql } from 'drizzle-orm/mariadb';
 import {
 	bigint,
@@ -530,6 +530,76 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 
 			expect(await db.select({ v6: addresses.v6 }).from(addresses).where(eq(addresses.v6, '2001:db8::ff00:42:8329')))
 				.toStrictEqual([{ v6: '2001:db8::ff00:42:8329' }]);
+		} finally {
+			await db.$client.end();
+		}
+	});
+
+	test('bit and set columns', async ({ client }) => {
+		const racks = mariadbTable('mdb_racks', {
+			id: serial('id').primaryKey(),
+			name: varchar('name', { length: 32 }).notNull(),
+		});
+		const devices = mariadbTable('mdb_devices', (t) => ({
+			id: t.serial('id').primaryKey(),
+			rackId: t.bigint('rack_id', { mode: 'number', unsigned: true }).notNull(),
+			on: t.bit('on').notNull(),
+			flags: t.bit('flags', { length: 12 }),
+			mask: t.bit('mask', { length: 64 }),
+			roles: t.mariadbSet('roles', ['admin', 'editor', 'viewer']).notNull(),
+		}));
+		const relations = defineRelations({ racks, devices }, (r) => ({
+			racks: { devices: r.many.devices({ from: r.racks.id, to: r.devices.rackId }) },
+		}));
+		expect([devices.on, devices.flags, devices.mask, devices.roles].map((column) => column.getSQLType()))
+			.toStrictEqual(['bit(1)', 'bit(12)', 'bit(64)', "set('admin','editor','viewer')"]);
+
+		await client.query('create table mdb_racks (id serial primary key, name varchar(32) not null)');
+		await client.query(
+			'create table mdb_devices (id serial primary key, rack_id bigint unsigned not null, `on` bit(1) not null, '
+				+ "flags bit(12), mask bit(64), roles set('admin','editor','viewer') not null)",
+		);
+
+		const db = drizzle({ connection: connectionConfig(client.database), relations });
+		try {
+			await db.insert(racks).values({ name: 'A1' });
+			// 64 bits with the highest one set: more than a `number` holds
+			const high = `1${'0'.repeat(60)}101`;
+			const low = `${'0'.repeat(60)}1010`;
+			const rows = [
+				// The members of a set come back in the order of its declaration
+				{ id: 1, rackId: 1, on: '1', flags: '000000000101', mask: high, roles: ['admin', 'viewer'] },
+				{ id: 2, rackId: 1, on: '0', flags: null, mask: low, roles: [] },
+			];
+			expect(
+				await db.insert(devices).values([
+					{ rackId: 1, on: '1', flags: '000000000101', mask: high, roles: ['viewer', 'admin'] },
+					{ rackId: 1, on: '0', mask: low, roles: [] },
+				]).returning(),
+			).toStrictEqual(rows);
+
+			// Text protocol, binary protocol, and inside the JSON of a relational query
+			const all = db.select().from(devices).orderBy(devices.id);
+			expect(await all).toStrictEqual(rows);
+			expect(await all.prepare().execute()).toStrictEqual(rows);
+			expect(await db.query.racks.findMany({ with: { devices: { orderBy: { id: 'asc' } } } }))
+				.toStrictEqual([{ id: 1, name: 'A1', devices: rows }]);
+
+			const idsWhere = (where: SQL) => db.select({ id: devices.id }).from(devices).where(where).orderBy(devices.id);
+			// A placeholder of a filter takes the value as it is: the column has to be named to convert it
+			const prepared = db.select({ id: devices.id }).from(devices)
+				.where(eq(devices.mask, sql.param(sql.placeholder('mask'), devices.mask))).prepare();
+			expect(await idsWhere(eq(devices.flags, '000000000101'))).toStrictEqual([{ id: 1 }]);
+			expect(await idsWhere(eq(devices.on, '0'))).toStrictEqual([{ id: 2 }]);
+			expect(await idsWhere(eq(devices.mask, high))).toStrictEqual([{ id: 1 }]);
+			expect(await prepared.execute({ mask: high })).toStrictEqual([{ id: 1 }]);
+			expect(await prepared.execute({ mask: low })).toStrictEqual([{ id: 2 }]);
+			expect(await idsWhere(eq(devices.roles, ['admin', 'viewer']))).toStrictEqual([{ id: 1 }]);
+			expect(await idsWhere(eq(devices.roles, []))).toStrictEqual([{ id: 2 }]);
+			expect(await idsWhere(sql`find_in_set('viewer', ${devices.roles})`)).toStrictEqual([{ id: 1 }]);
+
+			expect(() => db.insert(devices).values({ rackId: 1, on: '2', roles: [] }).toSQL())
+				.toThrow(/expected a string of 0 and 1: "2"/);
 		} finally {
 			await db.$client.end();
 		}

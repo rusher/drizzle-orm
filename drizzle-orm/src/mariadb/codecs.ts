@@ -15,6 +15,16 @@ const vectorFromBytes = (bytes: Buffer): number[] => {
  */
 export const mariadbCodecs: MariaDbCodecs = {
 	...mysql2Codecs,
+	bit: {
+		// The bytes of the value, the high one first
+		normalize: (bytes: Buffer): string => {
+			let bits = '';
+			for (const byte of bytes) bits += byte.toString(2).padStart(8, '0');
+			return bits;
+		},
+		// Inside JSON the bytes would be characters of the text, some of them not valid ones
+		castInJson: (name) => sql`bin(${name})`,
+	},
 	vector: {
 		normalize: vectorFromBytes,
 		// Inside JSON the bytes travel as base64, so that a number is the same one however the row is read

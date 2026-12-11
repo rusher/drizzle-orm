@@ -1,9 +1,11 @@
 import type { Equal } from 'type-tests/utils.ts';
 import { Expect } from 'type-tests/utils.ts';
 import {
+	bit,
 	inet4,
 	inet6,
 	mariadbSchema,
+	mariadbSet,
 	mariadbTable,
 	mariadbTableCreator,
 	mysqlTable,
@@ -41,6 +43,35 @@ Expect<Equal<'string', typeof hosts.config._.dataType>>;
 // @ts-expect-error - no config
 vector('embedding');
 
+// `bit` is a string of bits, `set` an array of the values it is declared with
+{
+	const devices = mariadbTable('devices', {
+		on: bit('on').notNull(),
+		flags: bit('flags', { length: 12 }),
+		roles: mariadbSet('roles', ['admin', 'editor', 'viewer']).notNull(),
+		tags: mariadbSet(['new', 'sale'] as const),
+	});
+	Expect<
+		Equal<
+			{
+				on: string;
+				flags: string | null;
+				roles: ('admin' | 'editor' | 'viewer')[];
+				tags: ('new' | 'sale')[] | null;
+			},
+			typeof devices.$inferSelect
+		>
+	>;
+	Expect<Equal<'string binary', typeof devices.flags._.dataType>>;
+	Expect<Equal<'array', typeof devices.roles._.dataType>>;
+	Expect<Equal<['admin', 'editor', 'viewer'], typeof devices.roles.enumValues>>;
+
+	// @ts-expect-error - a set has values
+	mariadbSet('roles', []);
+	// @ts-expect-error - a set has values
+	mariadbSet('roles');
+}
+
 // The columns callback of a MariaDB table has MariaDB's types next to MySQL's, wherever the table is declared
 {
 	const fromCallback = mariadbTable('hosts', (t) => ({
@@ -61,8 +92,18 @@ vector('embedding');
 	const inSchema = mariadbSchema('inventory').table('hosts', (t) => ({ id: t.uuid().primaryKey(), v6: t.inet6() }));
 	Expect<Equal<{ id: string; v6: string | null }, typeof inSchema.$inferSelect>>;
 
-	const created = mariadbTableCreator((name) => `app_${name}`)('hosts', (t) => ({ id: t.uuid(), v4: t.inet4() }));
-	Expect<Equal<{ id: string | null; v4: string | null }, typeof created.$inferSelect>>;
+	const created = mariadbTableCreator((name) => `app_${name}`)('hosts', (t) => ({
+		id: t.uuid(),
+		v4: t.inet4(),
+		on: t.bit(),
+		roles: t.mariadbSet(['admin', 'viewer']),
+	}));
+	Expect<
+		Equal<
+			{ id: string | null; v4: string | null; on: string | null; roles: ('admin' | 'viewer')[] | null },
+			typeof created.$inferSelect
+		>
+	>;
 }
 
 // A MySQL table has none of them
