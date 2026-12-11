@@ -145,15 +145,16 @@ export class MariaDbDriverSession<
 		const rowsAsArray = mode === 'arrays';
 		// Rows read for a mapper are decoded by codecs, from one form whatever the client's options are
 		const decoded = mapper !== undefined && mode !== 'raw';
-		const options: string | QueryOptions = decoded
+		// Values nothing maps are decoded as the client decodes them. What a result is made of is not the client's:
+		// parameters are positional, and a result comes without its metadata
+		const options: QueryOptions = decoded
 			? decodedRowsOptions(query.sql, rowsAsArray)
+			: mode !== 'raw'
+			? { sql: query.sql, rowsAsArray, metaAsArray: false, nestTables: false, namedPlaceholders: false }
 			: mapper !== undefined
 			// What a mapper reads of the outcome of a statement
 			? { sql: query.sql, insertIdAsNumber: true, metaAsArray: false, namedPlaceholders: false }
-			// Results nothing maps come in the client's own format
-			: mode === 'raw'
-			? query.sql
-			: { sql: query.sql, rowsAsArray };
+			: { sql: query.sql, metaAsArray: false, namedPlaceholders: false };
 
 		// A query prepared with `.prepare()` is a server-side prepared statement, which the connector caches
 		const executor = (params?: unknown[]): Promise<any> =>
@@ -161,8 +162,8 @@ export class MariaDbDriverSession<
 
 		const iterator = async function*(params?: unknown[]): AsyncGenerator<any> {
 			const connection = pool ? await pool.getConnection() : client as Connection;
-			const stream = connection.queryStream(options, params) as Readable & { close(): void };
 
+			let stream: (Readable & { close(): void }) | undefined;
 			let error: unknown;
 			let finished = false;
 			// Resolves when the stream has rows to read or is finished
@@ -177,15 +178,16 @@ export class MariaDbDriverSession<
 				notify();
 			};
 
-			stream.on('readable', notify);
-			stream.on('end', finish);
-			stream.on('close', finish);
-			stream.on('error', (e) => {
-				error = e;
-				finish();
-			});
-
 			try {
+				stream = connection.queryStream(options, params) as Readable & { close(): void };
+				stream.on('readable', notify);
+				stream.on('end', finish);
+				stream.on('close', finish);
+				stream.on('error', (e) => {
+					error = e;
+					finish();
+				});
+
 				// Rows are read as they come: awaiting happens once per batch the socket delivers, not once per row
 				while (true) {
 					const row = stream.read();
@@ -198,13 +200,15 @@ export class MariaDbDriverSession<
 					await wait();
 				}
 			} finally {
-				if (!finished) {
+				if (stream && !finished) {
 					// Rows left unread are dropped, the connection is free once the server has sent them all.
 					// A stream that is listened to for 'readable' would not flow
 					stream.off('readable', notify);
+					// Waited for from before the stream is told to end, in case it ends at once
+					const ended = wait();
 					stream.close();
 					stream.resume();
-					await wait();
+					await ended;
 				}
 
 				if (pool) await (connection as PoolConnection).release();
@@ -305,9 +309,13 @@ function readServerInfo(info: ConnectionInfo | null | undefined, dialect: MariaD
 }
 
 async function warnIfGroupConcatIsLimited(connection: Connection): Promise<void> {
-	const [row] = await connection.query<{ len: unknown; packet: unknown }[]>(
-		'select @@group_concat_max_len as len, @@max_allowed_packet as packet',
-	);
+	// One row as an object, whatever form the client reads its rows in
+	const [row] = await connection.query<{ len: unknown; packet: unknown }[]>({
+		sql: 'select @@group_concat_max_len as len, @@max_allowed_packet as packet',
+		rowsAsArray: false,
+		metaAsArray: false,
+		nestTables: false,
+	});
 	if (!row || Number(row.len) >= Number(row.packet)) return;
 
 	console.warn(

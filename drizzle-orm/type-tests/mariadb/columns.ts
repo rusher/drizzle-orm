@@ -97,10 +97,17 @@ vector('embedding');
 		v4: t.inet4(),
 		on: t.bit(),
 		roles: t.mariadbSet(['admin', 'viewer']),
+		kind: t.mariadbEnum(['server', 'router']),
 	}));
 	Expect<
 		Equal<
-			{ id: string | null; v4: string | null; on: string | null; roles: ('admin' | 'viewer')[] | null },
+			{
+				id: string | null;
+				v4: string | null;
+				on: string | null;
+				roles: ('admin' | 'viewer')[] | null;
+				kind: 'server' | 'router' | null;
+			},
 			typeof created.$inferSelect
 		>
 	>;

@@ -111,17 +111,31 @@ export function lastval(sequence: MariaDbSequence): SQL<number | null> {
 
 /**
  * Moves a sequence: its next number is the one after `value`, or `value` itself with `isUsed: false`. The result
- * is `value`, or `null` when the sequence was already past it and stayed where it was.
+ * is `value`, a `bigint` when it is given as one, or `null` when the sequence was already past it and stayed where
+ * it was.
  *
  * The server takes `value` as a literal, so it is written in the SQL: it cannot be a placeholder.
  */
 export function setval(
 	sequence: MariaDbSequence,
+	value: number,
+	options?: { isUsed?: boolean },
+): SQL<number | null>;
+export function setval(
+	sequence: MariaDbSequence,
+	value: bigint,
+	options?: { isUsed?: boolean },
+): SQL<bigint | null>;
+export function setval(
+	sequence: MariaDbSequence,
 	value: number | bigint,
 	{ isUsed = true }: { isUsed?: boolean } = {},
-): SQL<number | null> {
-	if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+): SQL<number | bigint | null> {
+	const isBigInt = typeof value === 'bigint';
+	// It is written in the SQL as it is: nothing but an integer gets there
+	if (!isBigInt && !Number.isSafeInteger(value)) {
 		throw new DrizzleError({ message: `setval() takes an integer, as a bigint past the safe integers: got ${value}` });
 	}
-	return sql`setval(${sequence}, ${sql.raw(`${value}${isUsed ? '' : ', false'}`)})`.mapWith(Number);
+	return sql<number | bigint | null>`setval(${sequence}, ${sql.raw(`${value}${isUsed ? '' : ', false'}`)})`
+		.mapWith(isBigInt ? BigInt : Number);
 }

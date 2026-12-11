@@ -1,17 +1,19 @@
 import { createPool, type Pool, type PoolConfig } from 'mariadb';
 import { entityKind } from '~/entity.ts';
 import { DefaultLogger } from '~/logger.ts';
+import type { MariaDbCodecs } from '~/mariadb-core/codecs.ts';
 import { MariaDbDatabase } from '~/mariadb-core/db.ts';
 import { MariaDbDialect } from '~/mariadb-core/dialect.ts';
 import type { MariaDbVersion } from '~/mariadb-core/version.ts';
-import type { DrizzleMySqlConfig } from '~/mysql-core/utils.ts';
 import type { AnyRelations, EmptyRelations } from '~/relations.ts';
-import { jitCompatCheck } from '~/utils.ts';
+import { type DrizzleConfig, jitCompatCheck } from '~/utils.ts';
 import { mariadbCodecs } from './codecs.ts';
 import type { MariaDbClient, MariaDbQueryResultHKT } from './session.ts';
 import { MariaDbDriverSession, mariadbInitSql } from './session.ts';
 
-export type DrizzleMariaDbConfig<TRelations extends AnyRelations> = DrizzleMySqlConfig<TRelations> & {
+export type DrizzleMariaDbConfig<TRelations extends AnyRelations> = DrizzleConfig<TRelations> & {
+	/** Codecs of MySQL's types and of the ones only MariaDB has, {@link mariadbCodecs} by default */
+	codecs?: MariaDbCodecs | undefined;
 	/**
 	 * Version of the MariaDB server, like `'11.8.2'`: SQL is generated for it.
 	 *
@@ -91,7 +93,8 @@ function constructWithPool<TRelations extends AnyRelations>(
  *   MariaDB cuts the `json_arrayagg()` results of relational queries at it. A client passed as `client` is only
  *   checked once: add `set session group_concat_max_len = @@max_allowed_packet` to its `initSql`
  * - queries run in the text protocol, the ones prepared with `.prepare()` as server-side prepared statements
- * - `db.execute()` and queries that return no rows return what the connector returns, an `insertId` is a `bigint`
+ * - `db.execute()` and queries that return no rows return what the connector returns, an `insertId` is a `bigint`.
+ *   The `metaAsArray` and `namedPlaceholders` options of the client do not apply to the queries Drizzle sends
  * - `float` values are rounded to 6 significant digits by the text protocol
  * - `time` values keep 6 fractional digits in server-side prepared statements
  * - rows Drizzle maps are decoded the same whatever the client's own decoding options are (`typeCast`,

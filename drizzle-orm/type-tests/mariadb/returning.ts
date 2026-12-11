@@ -43,8 +43,22 @@ const deleteRaw = async () => await db.delete(cars).where(eq(cars.id, 1));
 	const prepared = db.insert(cars).values({ brand: sql.placeholder('brand') }).returning({ id: cars.id }).prepare();
 	Expect<Equal<{ id: number }[], Awaited<ReturnType<typeof prepared.execute>>>>;
 
+	// The clause closes the statement wherever `returning()` is called
+	const upsertedAfter = await db.insert(cars).values({ brand: 'BMW' }).returning({ id: cars.id })
+		.onDuplicateKeyUpdate({ set: { sold: true } });
+	Expect<Equal<{ id: number }[], typeof upsertedAfter>>;
+
 	const ids = await db.insert(cars).values({ brand: 'BMW' }).$returningId();
 	Expect<Equal<{ id: number }[], typeof ids>>;
+
+	// @ts-expect-error - `$returningId()` is a `returning` clause already
+	db.insert(cars).values({ brand: 'BMW' }).$returningId().returning();
+	// @ts-expect-error - and stays one
+	db.insert(cars).values({ brand: 'BMW' }).$returningId().comment('ids').returning();
+	const dynamicIds = await db.insert(cars).values({ brand: 'BMW' }).$dynamic().$returningId();
+	Expect<Equal<{ id: number }[], typeof dynamicIds>>;
+	// @ts-expect-error - `returning()` is what gives the updated rows
+	db.insert(cars).values({ brand: 'BMW' }).$returningId().onDuplicateKeyUpdate({ set: { sold: true } });
 
 	// @ts-expect-error - a query has one `returning` clause
 	db.insert(cars).values({ brand: 'BMW' }).returning().returning();
@@ -106,6 +120,16 @@ const deleteRaw = async () => await db.delete(cars).where(eq(cars.id, 1));
 	}
 	for await (const row of db.delete(cars).returning({ id: cars.id }).prepare().iterator()) {
 		Expect<Equal<{ id: number }, typeof row>>;
+	}
+	// The ids of `$returningId()` are rows of a `returning` clause too
+	for await (const row of db.insert(cars).values({ brand: 'BMW' }).$returningId().iterator()) {
+		Expect<Equal<{ id: number }, typeof row>>;
+	}
+	for await (const row of db.insert(cars).values({ brand: 'BMW' }).$returningId().comment('ids').prepare().iterator()) {
+		Expect<Equal<{ id: number }, typeof row>>;
+	}
+	for await (const row of db.insert(cars).values({ brand: 'BMW' }).iterator()) {
+		Expect<Equal<never, typeof row>>;
 	}
 
 	// Without the clause there is no row

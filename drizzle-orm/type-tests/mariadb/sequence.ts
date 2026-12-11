@@ -27,7 +27,10 @@ const next = () => nextval(orderNumbers);
 Expect<Equal<SQL<number | null>, ReturnType<typeof last>>>;
 const last = () => lastval(orderNumbers);
 Expect<Equal<SQL<number | null>, ReturnType<typeof moved>>>;
-const moved = () => setval(orderNumbers, 5000n, { isUsed: false });
+const moved = () => setval(orderNumbers, 5000, { isUsed: false });
+// A value given as a `bigint` is read as one
+Expect<Equal<SQL<bigint | null>, ReturnType<typeof movedFar>>>;
+const movedFar = () => setval(orderNumbers, 9007199254740993n);
 
 // The value of `setval` is written in the SQL
 // @ts-expect-error - no placeholder

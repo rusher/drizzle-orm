@@ -22,6 +22,7 @@ import { commonStringChunks, StringChunk } from '~/sql/common-chunks.ts';
 import { SQL, sql } from '~/sql/sql.ts';
 import type { SQLChunk } from '~/sql/sql.ts';
 import { Qualifier, TableColumns } from '~/table.ts';
+import type { MariaDbCodecs } from './codecs.ts';
 import type { MariaDbDeleteConfig } from './query-builders/delete.ts';
 import type { MariaDbUpdateConfig } from './query-builders/update.ts';
 import {
@@ -34,7 +35,9 @@ import {
 	parseMariaDbVersion,
 } from './version.ts';
 
-export interface MariaDbDialectConfig extends MySqlDialectConfig {
+export interface MariaDbDialectConfig extends Omit<MySqlDialectConfig, 'codecs'> {
+	/** Codecs of MySQL's types and of the ones only MariaDB has */
+	codecs?: MariaDbCodecs;
 	/**
 	 * Version of the MariaDB server, like `'11.8.2'`. When set, it is used as is and the server is never asked for
 	 * its version

@@ -1,6 +1,7 @@
 import type { Equal } from 'type-tests/utils.ts';
 import { Expect } from 'type-tests/utils.ts';
 import {
+	MariaDbDialect,
 	mariadbTable,
 	serial,
 	vecDistance,
@@ -9,7 +10,7 @@ import {
 	vector,
 	vectorIndex,
 } from '~/mariadb-core/index.ts';
-import { drizzle } from '~/mariadb/index.ts';
+import { drizzle, mariadbCodecs } from '~/mariadb/index.ts';
 import { type SQL, sql } from '~/sql/sql.ts';
 
 const documents = mariadbTable('documents', {
@@ -54,4 +55,17 @@ vectorIndex('documents_embedding_idx').on(documents.embedding).distance('manhatt
 	const distance = vecDistanceEuclidean(documents.embedding, embedding);
 	const nearest = await db.select({ id: documents.id, distance }).from(documents).orderBy(distance).limit(5);
 	Expect<Equal<{ id: number; distance: number }[], typeof nearest>>;
+}
+
+// The codecs of a MariaDB database have the types only MariaDB has
+{
+	const vectorCodec = {
+		normalize: (bytes: Buffer): number[] => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4)],
+	};
+	drizzle({ connection: 'mariadb://localhost/db', codecs: { ...mariadbCodecs, vector: vectorCodec } });
+	drizzle({ connection: 'mariadb://localhost/db', codecs: { vector: vectorCodec } });
+	new MariaDbDialect({ codecs: { vector: vectorCodec } });
+
+	// @ts-expect-error - not a type of MariaDB
+	new MariaDbDialect({ codecs: { hstore: vectorCodec } });
 }

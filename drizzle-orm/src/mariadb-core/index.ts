@@ -1,6 +1,7 @@
 // MariaDB shares MySQL's column types, constraints, operators and builders: the MySQL ones are the MariaDB ones,
 // and what differs is declared here over them. Every module of `~/mysql-core/index.ts` is listed but `casing.ts`,
-// whose `snakeCase` and `camelCase` the ones of `./casing.ts` replace
+// whose `snakeCase` and `camelCase` the ones of `./casing.ts` replace, and `query-builders/query-builder.ts`, whose
+// `QueryBuilder` the one of `./query-builders/query-builder.ts` replaces
 export * from '~/mysql-core/alias.ts';
 export * from '~/mysql-core/async/index.ts';
 export * from '~/mysql-core/checks.ts';
@@ -11,7 +12,11 @@ export * from '~/mysql-core/dialect.ts';
 export * from '~/mysql-core/foreign-keys.ts';
 export * from '~/mysql-core/indexes.ts';
 export * from '~/mysql-core/primary-keys.ts';
-export * from '~/mysql-core/query-builders/index.ts';
+export * from '~/mysql-core/query-builders/delete.ts';
+export * from '~/mysql-core/query-builders/insert.ts';
+export * from '~/mysql-core/query-builders/select.ts';
+export * from '~/mysql-core/query-builders/select.types.ts';
+export * from '~/mysql-core/query-builders/update.ts';
 export * from '~/mysql-core/schema.ts';
 export * from '~/mysql-core/session.ts';
 export * from '~/mysql-core/subquery.ts';

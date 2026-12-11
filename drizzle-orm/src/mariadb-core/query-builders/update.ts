@@ -1,17 +1,16 @@
 import { entityKind } from '~/entity.ts';
 import type { MySqlAsyncRuntimeHKT } from '~/mysql-core/async/session.ts';
 import { MySqlAsyncUpdateBase } from '~/mysql-core/async/update.ts';
-import type { MySqlColumn } from '~/mysql-core/columns/common.ts';
 import type { SelectedFieldsFlat, SelectedFieldsOrdered } from '~/mysql-core/query-builders/select.types.ts';
 import type { MySqlUpdateConfig, MySqlUpdateHKTBase } from '~/mysql-core/query-builders/update.ts';
 import type { MySqlQueryResultHKT } from '~/mysql-core/session.ts';
 import type { MySqlTable } from '~/mysql-core/table.ts';
 import type { SelectResultFields } from '~/query-builders/select.types.ts';
 import { type InferSelectModel, Table } from '~/table.ts';
-import { applyMixins, type Assume, orderSelectedFields } from '~/utils.ts';
+import { applyMixins, type Assume } from '~/utils.ts';
 import type { MariaDbDialect } from '../dialect.ts';
 import type { MariaDbPreparedQuery, MariaDbSession } from '../session.ts';
-import { prepareReturning } from './returning.ts';
+import { orderReturning, prepareReturning } from './returning.ts';
 import { MariaDbRunnableQuery } from './runnable.ts';
 
 export interface MariaDbUpdateConfig extends MySqlUpdateConfig {
@@ -87,7 +86,7 @@ export class MariaDbUpdateBase<
 		fields: TSelectedFields,
 	): MariaDbUpdateReturning<this, TDynamic, SelectResultFields<TSelectedFields>>;
 	returning(fields: SelectedFieldsFlat = this.config.table[Table.Symbol.Columns]): unknown {
-		this.config.returning = orderSelectedFields<MySqlColumn>(fields, undefined, this.dialect.codecs);
+		this.config.returning = orderReturning(fields, this.dialect);
 		return this;
 	}
 

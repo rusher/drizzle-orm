@@ -3,6 +3,7 @@ import { count, defineRelations, desc, eq, gt, is, type SQL, sql } from 'drizzle
 import { drizzle, type MariaDbDriverDatabase, mariadbInitSql } from 'drizzle-orm/mariadb';
 import {
 	bigint,
+	binary,
 	boolean,
 	datetime,
 	decimal,
@@ -21,6 +22,7 @@ import {
 	nextval,
 	oldValue,
 	parseMariaDbVersion,
+	QueryBuilder,
 	serial,
 	setval,
 	text,
@@ -34,6 +36,7 @@ import {
 } from 'drizzle-orm/mariadb-core';
 import { migrate } from 'drizzle-orm/mariadb/migrator';
 import * as mariadb from 'mariadb';
+import { Readable } from 'node:stream';
 import { describe, expect, vi } from 'vitest';
 import { mariadbConnectionString, mariadbInitSqlOption, mariadbTest as test } from '../mysql/instrumentation';
 import { tests } from '../mysql/mysql-common';
@@ -215,6 +218,59 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			.toStrictEqual([{ id: keys[0] }, { id: keys[1] }]);
 	});
 
+	test('$returningId decodes the ids as their columns are read', async ({ db: mysqlDb, client }) => {
+		const db = mariadbOf(mysqlDb);
+		const events = mariadbTable('mdb_returning_ids_1', {
+			id: bigint('id', { mode: 'bigint', unsigned: true }).autoincrement().primaryKey(),
+			name: varchar('name', { length: 32 }).notNull(),
+		});
+		const labels = mariadbTable('mdb_returning_ids_2', {
+			id: bigint('id', { mode: 'string', unsigned: true }).autoincrement().primaryKey(),
+			name: varchar('name', { length: 32 }).notNull(),
+		});
+		let nextFlags = 5;
+		const devices = mariadbTable('mdb_returning_ids_3', (t) => ({
+			flags: t.bit('flags', { length: 8 }).primaryKey().$defaultFn(() => (nextFlags++).toString(2).padStart(8, '0')),
+			name: t.varchar('name', { length: 32 }).notNull(),
+		}));
+		const tokens = mariadbTable('mdb_returning_ids_4', {
+			token: binary('token', { length: 4 }).primaryKey().$defaultFn(() => 'abcd'),
+			name: varchar('name', { length: 32 }).notNull(),
+		});
+		// Not generated: no id to return
+		const plain = mariadbTable('mdb_returning_ids_5', { id: int('id').primaryKey() });
+
+		for (const name of ['mdb_returning_ids_1', 'mdb_returning_ids_2']) {
+			await client.query(
+				`create table ${name} (id bigint unsigned auto_increment primary key, name varchar(32) not null) `
+					+ 'auto_increment = 9007199254740993',
+			);
+		}
+		await client.query('create table mdb_returning_ids_3 (flags bit(8) primary key, name varchar(32) not null)');
+		await client.query('create table mdb_returning_ids_4 (token binary(4) primary key, name varchar(32) not null)');
+		await client.query('create table mdb_returning_ids_5 (id int primary key)');
+
+		// Past the safe integers, where the id deduced from an OK packet is no longer exact
+		expect(await db.insert(events).values([{ name: 'a' }, { name: 'b' }]).$returningId())
+			.toStrictEqual([{ id: 9007199254740993n }, { id: 9007199254740994n }]);
+		expect(await db.insert(labels).values({ name: 'a' }).$returningId()).toStrictEqual([{ id: '9007199254740993' }]);
+		expect(await db.insert(devices).values([{ name: 'a' }, { name: 'b' }]).$returningId())
+			.toStrictEqual([{ flags: '00000101' }, { flags: '00000110' }]);
+		expect(await db.insert(tokens).values({ name: 'a' }).$returningId()).toStrictEqual([{ token: 'abcd' }]);
+		expect(await db.insert(plain).values({ id: 1 }).$returningId()).toStrictEqual([]);
+
+		// In the binary protocol, and read one by one
+		expect(
+			await db.insert(events).values({ name: sql.placeholder('name') }).$returningId().prepare().execute({ name: 'c' }),
+		)
+			.toStrictEqual([{ id: 9007199254740995n }]);
+		const streamed: { id: bigint }[] = [];
+		for await (const row of db.insert(events).values([{ name: 'd' }, { name: 'e' }]).$returningId().iterator()) {
+			streamed.push(row);
+		}
+		expect(streamed).toStrictEqual([{ id: 9007199254740996n }, { id: 9007199254740997n }]);
+	});
+
 	const createCarsTable = (name: string) =>
 		mariadbTable(name, {
 			id: serial('id').primaryKey(),
@@ -253,6 +309,23 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			await db.insert(cars).ignore().values([{ brand: 'Kia' }, { brand: 'Seat' }]).returning({ brand: cars.brand }),
 		)
 			.toStrictEqual([{ brand: 'Seat' }]);
+
+		// `returning()` goes before `onDuplicateKeyUpdate()` as well as after it. `$returningId()` goes with neither
+		const upsert = db.insert(cars).values([{ brand: 'BMW' }, { brand: 'Volvo' }])
+			.returning({ brand: cars.brand, price: cars.price })
+			.onDuplicateKeyUpdate({ set: { price: '55.00' } });
+		expect(upsert.toSQL().sql).toMatch(/ on duplicate key update `price` = \? returning `brand`, `price`$/);
+		expect(await upsert).toStrictEqual([{ brand: 'BMW', price: '55.00' }, { brand: 'Volvo', price: '0.00' }]);
+		const refused = /`\$returningId` cannot be used with `onDuplicateKeyUpdate`: use `returning`/;
+		const insert = () => db.insert(cars).values({ brand: 'BMW' }).$dynamic();
+		expect(() => insert().$returningId().onDuplicateKeyUpdate({ set: { sold: true } })).toThrow(refused);
+		expect(() => insert().onDuplicateKeyUpdate({ set: { sold: true } }).$returningId()).toThrow(refused);
+
+		// A clause has a field, in every statement
+		const noField = /`returning\(\)` needs at least one field/;
+		expect(() => db.insert(cars).values({ brand: 'x' }).returning({})).toThrow(noField);
+		expect(() => db.update(cars).set({ sold: true }).returning({})).toThrow(noField);
+		expect(() => db.delete(cars).returning({})).toThrow(noField);
 
 		const prepared = db.insert(cars).values({ brand: sql.placeholder('brand') }).returning({ brand: cars.brand })
 			.prepare();
@@ -368,6 +441,28 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		expect(updateNoWait.toSQL().sql).toMatch(/ for update nowait$/);
 
 		for (const query of [update, share, shareSkipLocked, updateNoWait]) expect(await query).toEqual([]);
+	});
+
+	test('queries built without a database are in the SQL of MariaDB', async ({ db, push }) => {
+		const users = createUserTable('mdb_users_6');
+		await push({ users });
+
+		const qb = new QueryBuilder();
+		expect(qb.select().from(users).for('share').toSQL().sql).toMatch(/ lock in share mode$/);
+		expect(() => qb.select().from(users).leftJoinLateral(qb.select().from(users).as('sq'), sql`true`).toSQL())
+			.toThrow('MariaDB does not support lateral joins');
+		expect(dialectOf(new QueryBuilder({ serverVersion: '12.3.1' }).select().from(users)).serverVersion)
+			.toStrictEqual({ major: 12, minor: 3, patch: 1 });
+
+		// A database runs them, and the callbacks of its builders build with its own dialect
+		await db.insert(users).values({ name: 'John' });
+		expect(await db.select().from(qb.select({ name: users.name }).from(users).as('names')))
+			.toStrictEqual([{ name: 'John' }]);
+		const copy = db.insert(users).select((qb) => {
+			expect(dialectOf(qb.select().from(users))).toBe(dialectOf(db));
+			return qb.select().from(users).for('share');
+		});
+		expect(copy.toSQL().sql).toMatch(/ lock in share mode$/);
 	});
 
 	test('with ... update and with ... delete need MariaDB 12.3.1', async ({ db, push, client }) => {
@@ -773,10 +868,19 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		expect(await move(orderNumbers, 2000)).toStrictEqual([{ at: 2000 }]);
 		expect(await move(orderNumbers, 1500)).toStrictEqual([{ at: null }]);
 		expect(await next).toStrictEqual([{ number: 2010 }]);
-		expect(await move(qualified, 3000n, { isUsed: false })).toStrictEqual([{ at: 3000 }]);
+		// A value given as a `bigint` is read as one
+		expect(await move(qualified, 3000n, { isUsed: false })).toStrictEqual([{ at: 3000n }]);
 		expect(await db.select({ number: sql<bigint>`next value for ${orderNumbers}`.mapWith(BigInt) }).from(sql`dual`))
 			.toStrictEqual([{ number: 3000n }]);
 		expect(() => setval(orderNumbers, 1.5)).toThrow(/takes an integer/);
+		// It is written in the SQL: nothing but an integer gets there
+		expect(() => setval(orderNumbers, '1); drop table mdb_orders_seq; -- ' as unknown as number))
+			.toThrow(/takes an integer/);
+
+		const far = mariadbSequence('mdb_far_numbers');
+		await client.query('create sequence mdb_far_numbers maxvalue 9223372036854775806');
+		expect(await db.select({ at: setval(far, 9007199254740993n) }).from(sql`dual`))
+			.toStrictEqual([{ at: 9007199254740993n }]);
 	});
 
 	test('relations: more than 1 MiB is read whole, a result the server cut is an error', async ({ client }) => {
@@ -904,6 +1008,43 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		}
 	});
 
+	test('queries are sent and results read the same, whatever the options of the client', async ({ push, client }) => {
+		const users = createUserTable('mdb_users_7');
+		await push({ users });
+
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const connection = await mariadb.createConnection({
+			...connectionConfig(client.database),
+			initSql: mariadbInitSql,
+			metaAsArray: true,
+			namedPlaceholders: true,
+			nestTables: true,
+			rowsAsArray: true,
+		});
+		try {
+			const db = drizzle({ client: connection });
+
+			// Parameters are positional, and a result is not a pair with its metadata
+			expect(await db.insert(users).values([{ name: 'John' }, { name: 'Jane' }])).toMatchObject({ affectedRows: 2 });
+			expect(await db.update(users).set({ name: 'Jack' }).where(eq(users.id, 2))).toMatchObject({ affectedRows: 1 });
+			expect(await db.execute(sql`delete from ${users} where ${users.id} = ${1}`)).toMatchObject({ affectedRows: 1 });
+			expect(await db.insert(users).values({ name: 'Jill' }).$returningId()).toStrictEqual([{ id: 3 }]);
+
+			// Rows asked for as objects or as arrays are that
+			const names = sql`select ${users.name} from ${users} where ${users.id} > ${1} order by ${users.id}`;
+			expect(await db.execute(names, 'objects')).toStrictEqual([{ name: 'Jack' }, { name: 'Jill' }]);
+			expect(await db.execute(names, 'arrays')).toStrictEqual([['Jack'], ['Jill']]);
+			expect(await db.select({ name: users.name }).from(users).where(gt(users.id, 1)).orderBy(users.id))
+				.toStrictEqual([{ name: 'Jack' }, { name: 'Jill' }]);
+
+			// The check of `group_concat_max_len` reads its row whatever form the client reads rows in
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+			await connection.end();
+		}
+	});
+
 	test('.prepare() runs as a server-side prepared statement', async ({ db, push, client }) => {
 		const users = createUserTable('mdb_users_5');
 		await push({ users });
@@ -942,6 +1083,34 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		}
 		expect(read).toBe(3);
 		expect(await db.select({ n: count() }).from(sql`seq_1_to_3`)).toEqual([{ n: 3 }]);
+	});
+
+	test('iterator frees the connection when the query is not sent, or ends as soon as it is stopped', async () => {
+		const numbers = (pool: unknown) =>
+			drizzle({ client: pool as mariadb.Pool, serverVersion: '11.8.2' }).select({ n: sql<number>`n` })
+				.from(sql`numbers`).iterator();
+		const poolOf = (queryStream: () => Readable) => {
+			const release = vi.fn(async () => {});
+			return { release, pool: { getConnection: async () => ({ queryStream, release }) } };
+		};
+
+		const unsent = poolOf(() => {
+			throw new Error('not sent');
+		});
+		await expect(numbers(unsent.pool).next()).rejects.toMatchObject({ cause: { message: 'not sent' } });
+		expect(unsent.release).toHaveBeenCalledTimes(1);
+
+		// A stream that ends while it is being closed, not later
+		const closed = poolOf(() => {
+			const stream = new Readable({ objectMode: true, read() {} });
+			for (const n of [1, 2, 3]) stream.push([n]);
+			return Object.assign(stream, { close: () => stream.emit('end') });
+		});
+		for await (const row of numbers(closed.pool)) {
+			expect(row).toStrictEqual({ n: 1 });
+			break;
+		}
+		expect(closed.release).toHaveBeenCalledTimes(1);
 	});
 
 	test('iterator rejects when the connection is dropped mid-stream', async () => {

@@ -1,4 +1,5 @@
 import { getMySqlColumnBuilders } from '~/mysql-core/columns/all.ts';
+import { mariadbEnum } from '../aliases.ts';
 import { bit } from './bit.ts';
 import { inet4 } from './inet4.ts';
 import { inet6 } from './inet6.ts';
@@ -14,6 +15,7 @@ export function getMariaDbColumnBuilders() {
 		bit,
 		inet4,
 		inet6,
+		mariadbEnum,
 		mariadbSet,
 		uuid,
 		vector,
