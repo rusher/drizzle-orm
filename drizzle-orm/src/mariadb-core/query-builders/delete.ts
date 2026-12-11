@@ -6,7 +6,7 @@ import type { SelectedFieldsFlat, SelectedFieldsOrdered } from '~/mysql-core/que
 import type { MySqlQueryResultHKT } from '~/mysql-core/session.ts';
 import type { MySqlTable } from '~/mysql-core/table.ts';
 import type { SelectResultFields } from '~/query-builders/select.types.ts';
-import { type InferSelectModel, Table } from '~/table.ts';
+import type { InferSelectModel } from '~/table.ts';
 import { applyMixins, type Assume } from '~/utils.ts';
 import type { MariaDbDialect } from '../dialect.ts';
 import type { MariaDbPreparedQuery, MariaDbSession } from '../session.ts';
@@ -83,8 +83,8 @@ export class MariaDbDeleteBase<
 	returning<TSelectedFields extends SelectedFieldsFlat>(
 		fields: TSelectedFields,
 	): MariaDbDeleteReturning<this, TDynamic, SelectResultFields<TSelectedFields>>;
-	returning(fields: SelectedFieldsFlat = this.config.table[Table.Symbol.Columns]): unknown {
-		this.config.returning = orderReturning(fields, this.dialect);
+	returning(fields?: SelectedFieldsFlat): unknown {
+		this.config.returning = orderReturning(fields, this.config.table, this.dialect);
 		return this;
 	}
 

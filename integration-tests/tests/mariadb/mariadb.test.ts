@@ -175,6 +175,143 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		expect(await db.select().from(users)).toEqual([{ id: 1, balance: 0 }]);
 	});
 
+	test('transaction: its statements are sent in order, logged, and fail as queries do', async () => {
+		const queries: string[] = [];
+		const pool = mariadb.createPool(mariadbConnectionString(mariadbInitSqlOption));
+		const db = drizzle({ client: pool, logger: { logQuery: (query) => queries.push(query) } });
+		const logged = () => queries.splice(0);
+		try {
+			// `set transaction` is for the next transaction: the server refuses it once the transaction has begun
+			await db.transaction(async (tx) => {
+				await tx.execute(sql`select 1`);
+				await tx.transaction(async (nested) => {
+					await nested.execute(sql`select 2`);
+				});
+			}, { isolationLevel: 'serializable' });
+			expect(logged()).toStrictEqual([
+				'set transaction isolation level serializable',
+				'begin',
+				'select 1',
+				'savepoint sp1',
+				'select 2',
+				'release savepoint sp1',
+				'commit',
+			]);
+
+			await db.transaction(async () => {}, {
+				isolationLevel: 'read committed',
+				accessMode: 'read only',
+				withConsistentSnapshot: true,
+			});
+			expect(logged()).toStrictEqual([
+				'set transaction isolation level read committed',
+				'start transaction with consistent snapshot, read only',
+				'commit',
+			]);
+
+			await expect(db.transaction(async (tx) => {
+				await tx.transaction(async () => {
+					throw new Error('inner');
+				});
+			})).rejects.toThrow('inner');
+			expect(logged()).toStrictEqual(['begin', 'savepoint sp1', 'rollback to savepoint sp1', 'rollback']);
+
+			// A statement the server refuses is the error of a query
+			await expect(db.transaction(async () => {}, { isolationLevel: 'snapshot' as 'serializable' })).rejects
+				.toMatchObject({ query: 'set transaction isolation level snapshot', cause: { code: 'ER_PARSE_ERROR' } });
+			expect(logged()).toStrictEqual(['set transaction isolation level snapshot', 'begin', 'rollback']);
+			expect(await one(db)).toEqual([{ one: 1 }]);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	test('transaction: what opens it is sent with its first statement', async () => {
+		const textOf = (query: string | { sql: string }) => typeof query === 'string' ? query : query.sql;
+
+		// The first statement is given to the connector before `begin` is answered, and so for a savepoint
+		const connection = await mariadb.createConnection(mariadbConnectionString(mariadbInitSqlOption));
+		const events: string[] = [];
+		const query = connection.query.bind(connection) as (query: unknown, values?: unknown) => Promise<unknown>;
+		connection.query = ((statement: string | { sql: string }, values?: unknown) => {
+			events.push(`sent: ${textOf(statement)}`);
+			return query(statement, values).finally(() => events.push(`answered: ${textOf(statement)}`));
+		}) as typeof connection.query;
+		try {
+			const db = drizzle({ client: connection });
+			await one(db);
+			events.length = 0;
+
+			await db.transaction(async (tx) => {
+				await tx.execute(sql`select 1`);
+				await tx.transaction(async (nested) => {
+					await nested.execute(sql`select 2`);
+				});
+			});
+			expect(events).toStrictEqual([
+				'sent: begin',
+				'sent: select 1',
+				'answered: begin',
+				'answered: select 1',
+				'sent: savepoint sp1',
+				'sent: select 2',
+				'answered: savepoint sp1',
+				'answered: select 2',
+				'sent: release savepoint sp1',
+				'answered: release savepoint sp1',
+				'sent: commit',
+				'answered: commit',
+			]);
+		} finally {
+			await connection.end();
+		}
+
+		// A statement that opens nothing is the error of the transaction, whatever ran or failed behind it
+		const refusing = (refused: string) => {
+			const sent: string[] = [];
+			const release = vi.fn(async () => {});
+			const client = {
+				getConnection: async () => ({
+					release,
+					query: async (statement: string | { sql: string }) => {
+						const text = textOf(statement);
+						sent.push(text);
+						if (text === refused || refused === 'all') throw new Error(`refused: ${text}`);
+						return [];
+					},
+				}),
+			};
+			return { sent, release, db: drizzle({ client: client as unknown as mariadb.Pool, serverVersion: '11.8.2' }) };
+		};
+
+		const lost = refusing('all');
+		await expect(lost.db.transaction(async (tx) => {
+			await tx.execute(sql`select 1`);
+		})).rejects.toMatchObject({ query: 'begin', cause: { message: 'refused: begin' } });
+		expect(lost.sent).toStrictEqual(['begin', 'select 1', 'rollback']);
+		expect(lost.release).toHaveBeenCalledTimes(1);
+
+		const notBegun = refusing('begin');
+		await expect(notBegun.db.transaction(async () => 'done')).rejects.toMatchObject({ query: 'begin' });
+		expect(notBegun.sent).toStrictEqual(['begin', 'rollback']);
+		expect(notBegun.release).toHaveBeenCalledTimes(1);
+
+		const notSaved = refusing('savepoint sp1');
+		await expect(notSaved.db.transaction(async (tx) => {
+			await tx.transaction(async (nested) => {
+				await nested.execute(sql`select 2`);
+			});
+		})).rejects.toMatchObject({ query: 'savepoint sp1' });
+		expect(notSaved.sent).toStrictEqual([
+			'begin',
+			'savepoint sp1',
+			'select 2',
+			'rollback to savepoint sp1',
+			'rollback',
+		]);
+		expect(notSaved.release).toHaveBeenCalledTimes(1);
+	});
+
 	test('$returningId reads the rows the server inserted', async ({ db, push, client }) => {
 		const users = mariadbTable('mdb_returning_1', {
 			id: serial('id').primaryKey(),
@@ -320,6 +457,15 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		const insert = () => db.insert(cars).values({ brand: 'BMW' }).$dynamic();
 		expect(() => insert().$returningId().onDuplicateKeyUpdate({ set: { sold: true } })).toThrow(refused);
 		expect(() => insert().onDuplicateKeyUpdate({ set: { sold: true } }).$returningId()).toThrow(refused);
+
+		// Every column of the table, as each database decodes them: the fields are ordered once for each
+		const jit = drizzle({ client: db.$client, jit: true });
+		for (const database of [jit, db, jit]) {
+			const [car] = await database.insert(cars).values({ brand: `Tesla ${await database.$count(cars)}`, tags: ['x'] })
+				.returning();
+			expect(car).toStrictEqual({ id: car!.id, brand: car!.brand, price: '0.00', sold: false, tags: ['x'] });
+			expect(await database.delete(cars).where(eq(cars.id, car!.id)).returning()).toStrictEqual([car]);
+		}
 
 		// A clause has a field, in every statement
 		const noField = /`returning\(\)` needs at least one field/;
@@ -971,6 +1117,7 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 				},
 			]
 		) {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			const connection = await mariadb.createConnection({
 				...connectionConfig(client.database),
 				initSql: mariadbInitSql,
@@ -1002,7 +1149,10 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 					json: { id: 1 },
 					set: 'a,c',
 				}]);
+				// The check of `group_concat_max_len` read the numbers of the server, not what the client casts them to
+				expect(warn).not.toHaveBeenCalled();
 			} finally {
+				warn.mockRestore();
 				await connection.end();
 			}
 		}
@@ -1111,6 +1261,21 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			break;
 		}
 		expect(closed.release).toHaveBeenCalledTimes(1);
+
+		// A stream that cannot be closed
+		const stuck = poolOf(() => {
+			const stream = new Readable({ objectMode: true, read() {} });
+			stream.push([1]);
+			return Object.assign(stream, {
+				close: () => {
+					throw new Error('not closed');
+				},
+			});
+		});
+		await expect((async () => {
+			for await (const _ of numbers(stuck.pool)) break;
+		})()).rejects.toThrow('not closed');
+		expect(stuck.release).toHaveBeenCalledTimes(1);
 	});
 
 	test('iterator rejects when the connection is dropped mid-stream', async () => {

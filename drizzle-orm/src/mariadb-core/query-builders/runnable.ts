@@ -30,8 +30,17 @@ export abstract class MariaDbRunnableQuery {
 		return pending.then(() => this._prepare().execute(placeholderValues));
 	}
 
-	async *iterator(placeholderValues?: Record<string, unknown>): AsyncGenerator<unknown> {
-		await this.session.ensureServerVersion();
+	/** The iterator of the prepared query itself once the server version is known: a row goes through one generator */
+	iterator(placeholderValues?: Record<string, unknown>): AsyncGenerator<unknown> {
+		const pending = this.session.ensureServerVersion();
+		return pending ? this.iteratorOnceReady(pending, placeholderValues) : this._prepare().iterator(placeholderValues);
+	}
+
+	private async *iteratorOnceReady(
+		pending: Promise<void>,
+		placeholderValues?: Record<string, unknown>,
+	): AsyncGenerator<unknown> {
+		await pending;
 		yield* this._prepare().iterator(placeholderValues);
 	}
 }

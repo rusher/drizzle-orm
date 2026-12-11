@@ -1,7 +1,7 @@
 import type { Connection, ConnectionInfo, Pool, PoolConnection, QueryOptions, UpsertResult } from 'mariadb';
 import type { Readable } from 'node:stream';
 import { entityKind } from '~/entity.ts';
-import { DrizzleError } from '~/errors.ts';
+import { DrizzleError, DrizzleQueryError } from '~/errors.ts';
 import type { Logger } from '~/logger.ts';
 import { NoopLogger } from '~/logger.ts';
 import { MariaDbTransaction } from '~/mariadb-core/db.ts';
@@ -14,7 +14,7 @@ import type {
 	MySqlTransactionConfig,
 } from '~/mysql-core/session.ts';
 import type { AnyRelations } from '~/relations.ts';
-import { sql } from '~/sql/sql.ts';
+import { fillPlaceholders } from '~/sql/sql.ts';
 import type { Query } from '~/sql/sql.ts';
 
 /** A client `drizzle()` takes: a pool, or one connection */
@@ -42,9 +42,9 @@ export interface MariaDbSessionOptions {
 	checkGroupConcatMaxLen?: boolean;
 }
 
-const begin = sql`begin`;
-const commit = sql`commit`;
-const rollback = sql`rollback`;
+const noParams: unknown[] = [];
+const noError = (): undefined => undefined;
+const asValue = (error: unknown): unknown => error;
 
 /**
  * Options of a query whose rows codecs decode, whatever the client was created with. Each type is read by the
@@ -76,6 +76,107 @@ const decodedRowsOptions = (sql: string, rowsAsArray: boolean): QueryOptions => 
 	nestTables: false,
 	namedPlaceholders: false,
 });
+
+/**
+ * A prepared query of the driver. Its `iterator()` reads the stream of the connector itself: a row goes through one
+ * generator
+ */
+export class MariaDbDriverPreparedQuery<T extends MySqlPreparedQueryConfig> extends MariaDbPreparedQuery<T> {
+	static override readonly [entityKind]: string = 'MariaDbDriverPreparedQuery';
+
+	constructor(
+		private client: MariaDbClient,
+		private pool: Pool | undefined,
+		private options: QueryOptions,
+		query: Query,
+		mapper: AnyMySqlMapper | undefined,
+		mode: 'arrays' | 'objects' | 'raw',
+		logger: Logger,
+		paramsInErrors: boolean | undefined,
+	) {
+		super(
+			// A query prepared with `.prepare()` is a server-side prepared statement, which the connector caches
+			(params) => this.serverSide ? client.execute(options, params) : client.query(options, params),
+			undefined,
+			query,
+			mapper,
+			mode,
+			logger,
+			paramsInErrors,
+		);
+	}
+
+	override async *iterator(placeholderValues: Record<string, unknown> = {}): AsyncGenerator<T['iterator']> {
+		const { query, mapper, pool } = this;
+		const text = query._sql ? query._sql.join(' ') : query.sql;
+		const params = query.params.length === 0 ? query.params : fillPlaceholders(query.params, placeholderValues);
+		this.logger.logQuery(text, params);
+
+		let connection: Connection | undefined;
+		let stream: (Readable & { close(): void }) | undefined;
+		let error: unknown;
+		let finished = false;
+		// Resolves when the stream has rows to read or is finished
+		let wake: (() => void) | undefined;
+		const wait = () =>
+			new Promise<void>((resolve) => {
+				wake = resolve;
+			});
+		const notify = () => wake?.();
+		const finish = () => {
+			finished = true;
+			notify();
+		};
+		try {
+			connection = pool ? await pool.getConnection() : this.client as Connection;
+			stream = connection.queryStream(this.options, params) as Readable & { close(): void };
+			stream.on('readable', notify);
+			stream.on('end', finish);
+			stream.on('close', finish);
+			stream.on('error', (e) => {
+				error = e;
+				finish();
+			});
+
+			// Rows are read as they come: awaiting happens once per batch the socket delivers, not once per row
+			while (true) {
+				let row = stream.read();
+				if (row !== null) {
+					if (mapper) {
+						// The rows that are there are mapped at once, as the rows of a result are
+						const batch = [row];
+						while ((row = stream.read()) !== null) batch.push(row);
+						const mapped = mapper(batch);
+						for (let i = 0; i < mapped.length; i++) yield mapped[i];
+					} else {
+						yield row;
+					}
+					continue;
+				}
+				if (error !== undefined) throw error;
+				if (finished) return;
+				await wait();
+			}
+		} catch (e) {
+			throw new DrizzleQueryError(text, this.paramsInErrors ? params : undefined, e as Error);
+		} finally {
+			try {
+				if (stream && !finished) {
+					// Rows left unread are dropped, the connection is free once the server has sent them all.
+					// A stream that is listened to for 'readable' would not flow
+					stream.off('readable', notify);
+					// Waited for from before the stream is told to end, in case it ends at once
+					const ended = wait();
+					stream.close();
+					stream.resume();
+					await ended;
+				}
+			} finally {
+				if (pool && connection) await (connection as PoolConnection).release();
+			}
+		}
+	}
+}
 
 /** What is read from the server once, shared by the sessions of a database */
 interface ServerState {
@@ -156,76 +257,41 @@ export class MariaDbDriverSession<
 			? { sql: query.sql, insertIdAsNumber: true, metaAsArray: false, namedPlaceholders: false }
 			: { sql: query.sql, metaAsArray: false, namedPlaceholders: false };
 
-		// A query prepared with `.prepare()` is a server-side prepared statement, which the connector caches
-		const executor = (params?: unknown[]): Promise<any> =>
-			prepared.serverSide ? client.execute(options, params) : client.query(options, params);
-
-		const iterator = async function*(params?: unknown[]): AsyncGenerator<any> {
-			const connection = pool ? await pool.getConnection() : client as Connection;
-
-			let stream: (Readable & { close(): void }) | undefined;
-			let error: unknown;
-			let finished = false;
-			// Resolves when the stream has rows to read or is finished
-			let wake: (() => void) | undefined;
-			const wait = () =>
-				new Promise<void>((resolve) => {
-					wake = resolve;
-				});
-			const notify = () => wake?.();
-			const finish = () => {
-				finished = true;
-				notify();
-			};
-
-			try {
-				stream = connection.queryStream(options, params) as Readable & { close(): void };
-				stream.on('readable', notify);
-				stream.on('end', finish);
-				stream.on('close', finish);
-				stream.on('error', (e) => {
-					error = e;
-					finish();
-				});
-
-				// Rows are read as they come: awaiting happens once per batch the socket delivers, not once per row
-				while (true) {
-					const row = stream.read();
-					if (row !== null) {
-						yield row;
-						continue;
-					}
-					if (error !== undefined) throw error;
-					if (finished) return;
-					await wait();
-				}
-			} finally {
-				if (stream && !finished) {
-					// Rows left unread are dropped, the connection is free once the server has sent them all.
-					// A stream that is listened to for 'readable' would not flow
-					stream.off('readable', notify);
-					// Waited for from before the stream is told to end, in case it ends at once
-					const ended = wait();
-					stream.close();
-					stream.resume();
-					await ended;
-				}
-
-				if (pool) await (connection as PoolConnection).release();
-			}
-		};
-
-		const prepared: MariaDbPreparedQuery<T> = new MariaDbPreparedQuery<T>(
-			executor,
-			iterator,
+		return new MariaDbDriverPreparedQuery<T>(
+			client,
+			pool,
+			options,
 			query,
 			mapper,
 			mode,
 			this.logger,
 			this.options.paramsInErrors,
 		);
+	}
 
-		return prepared;
+	/**
+	 * @internal
+	 * Runs a statement that controls a transaction. It is given to the connector as it is when this is called, with
+	 * nothing to build or to map, and is logged and fails as every query does
+	 */
+	async control(statement: string): Promise<void> {
+		this.logger.logQuery(statement, noParams);
+		try {
+			await this.client.query(statement);
+		} catch (e) {
+			throw new DrizzleQueryError(statement, this.options.paramsInErrors ? noParams : undefined, e as Error);
+		}
+	}
+
+	/**
+	 * @internal
+	 * Opens a transaction or a savepoint without waiting for the answer: the statement is given to the connector when
+	 * this is called, so the connector sends it ahead of the first statement of the transaction, with no round trip in
+	 * between. Resolves with the error of the statement, if any: it is thrown once the transaction has run. The server
+	 * only refuses such a statement when it refuses what follows too, as on a lost connection
+	 */
+	open(statement: string): Promise<unknown> {
+		return this.control(statement).then(noError, asValue);
 	}
 
 	override async transaction<T>(
@@ -244,18 +310,28 @@ export class MariaDbDriverSession<
 			this.relations,
 			0,
 		);
+		let opened: Promise<unknown> | undefined;
 		try {
-			// Both are sent at once, in this order: the connector does not wait for an answer to send the next command
 			const set = config && this.getSetTransactionSQL(config);
-			const start = (config && this.getStartTransactionSQL(config)) || begin;
-			await Promise.all([set && tx.execute(set), tx.execute(start)]);
+			const start = config && this.getStartTransactionSQL(config);
+			const begin = start ? this.dialect.sqlToQuery(start).sql : 'begin';
+			if (set) {
+				// The server may refuse an isolation level, and nothing is to run at another one: both statements are
+				// sent at once, in this order, and answered before the transaction runs
+				await Promise.all([session.control(this.dialect.sqlToQuery(set).sql), session.control(begin)]);
+			} else {
+				opened = session.open(begin);
+			}
 
 			const result = await transaction(tx);
-			await tx.execute(commit);
+			const refused = await opened;
+			if (refused !== undefined) throw refused;
+			await session.control('commit');
 			return result;
 		} catch (err) {
-			await tx.execute(rollback).catch(() => {});
-			throw err;
+			await session.control('rollback').catch(() => {});
+			// What failed in a transaction that was not opened failed because of that
+			throw (await opened) ?? err;
 		} finally {
 			if (pool) await (session.client as PoolConnection).release();
 		}
@@ -271,20 +347,23 @@ export class MariaDbDriverTransaction<
 		transaction: (tx: MariaDbDriverTransaction<TRelations>) => Promise<T>,
 	): Promise<T> {
 		const savepointName = `sp${this.nestedIndex + 1}`;
+		const session = this.session as MariaDbDriverSession<TRelations>;
 		const tx = new MariaDbDriverTransaction<TRelations>(
 			this.dialect,
-			this.session,
+			session,
 			this.relations,
 			this.nestedIndex + 1,
 		);
-		await tx.execute(sql.raw(`savepoint ${savepointName}`));
+		const opened = session.open(`savepoint ${savepointName}`);
 		try {
 			const result = await transaction(tx);
-			await tx.execute(sql.raw(`release savepoint ${savepointName}`));
+			const refused = await opened;
+			if (refused !== undefined) throw refused;
+			await session.control(`release savepoint ${savepointName}`);
 			return result;
 		} catch (err) {
-			await tx.execute(sql.raw(`rollback to savepoint ${savepointName}`)).catch(() => {});
-			throw err;
+			await session.control(`rollback to savepoint ${savepointName}`).catch(() => {});
+			throw (await opened) ?? err;
 		}
 	}
 }
@@ -309,12 +388,13 @@ function readServerInfo(info: ConnectionInfo | null | undefined, dialect: MariaD
 }
 
 async function warnIfGroupConcatIsLimited(connection: Connection): Promise<void> {
-	// One row as an object, whatever form the client reads its rows in
+	// One row as an object of the values the server sent, whatever form the client reads its rows in
 	const [row] = await connection.query<{ len: unknown; packet: unknown }[]>({
 		sql: 'select @@group_concat_max_len as len, @@max_allowed_packet as packet',
 		rowsAsArray: false,
 		metaAsArray: false,
 		nestTables: false,
+		typeCast: undefined,
 	});
 	if (!row || Number(row.len) >= Number(row.packet)) return;
 

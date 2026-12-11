@@ -5,6 +5,8 @@ import { MySqlColumn, MySqlColumnBuilder } from '~/mysql-core/columns/common.ts'
 import type { MySqlTable } from '~/mysql-core/table.ts';
 import { getColumnNameAndConfig } from '~/utils.ts';
 
+const bitString = /^[01]+$/;
+
 export class MariaDbBitBuilder extends MySqlColumnBuilder<
 	{
 		dataType: 'string binary';
@@ -47,11 +49,11 @@ export class MariaDbBit<T extends ColumnBaseConfig<'string binary'>>
 
 	/** The bits as the number they are: the server reads text given to a `bit` column as bytes */
 	override mapToDriverValue = (value: string): number | bigint => {
-		if (!/^[01]+$/.test(value)) {
+		if (!bitString.test(value)) {
 			throw new DrizzleError({ message: `Invalid value for a bit column, expected a string of 0 and 1: "${value}"` });
 		}
-		const bits = BigInt(`0b${value}`);
-		return bits <= Number.MAX_SAFE_INTEGER ? Number(bits) : bits;
+		// A number holds 53 bits exactly
+		return value.length <= 53 ? Number.parseInt(value, 2) : BigInt(`0b${value}`);
 	};
 }
 

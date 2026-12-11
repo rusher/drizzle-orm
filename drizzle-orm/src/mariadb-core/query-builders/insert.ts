@@ -2,7 +2,6 @@ import { entityKind } from '~/entity.ts';
 import { DrizzleError } from '~/errors.ts';
 import { MySqlAsyncInsertBase } from '~/mysql-core/async/insert.ts';
 import type { MySqlAsyncRuntimeHKT } from '~/mysql-core/async/session.ts';
-import type { MySqlColumn } from '~/mysql-core/columns/common.ts';
 import type {
 	MySqlInsertHKTBase,
 	MySqlInsertOnDuplicateKeyUpdateConfig,
@@ -13,11 +12,11 @@ import type { SelectedFieldsFlat } from '~/mysql-core/query-builders/select.type
 import type { MySqlQueryResultHKT } from '~/mysql-core/session.ts';
 import type { MySqlTable } from '~/mysql-core/table.ts';
 import type { SelectResultFields } from '~/query-builders/select.types.ts';
-import { type InferSelectModel, Table } from '~/table.ts';
+import type { InferSelectModel } from '~/table.ts';
 import { applyMixins, type Assume } from '~/utils.ts';
 import type { MariaDbDialect } from '../dialect.ts';
 import type { MariaDbPreparedQuery, MariaDbSession } from '../session.ts';
-import { orderReturning, prepareReturning } from './returning.ts';
+import { orderReturning, orderReturningIds, prepareReturning } from './returning.ts';
 import { MariaDbRunnableQuery } from './runnable.ts';
 
 export interface MariaDbInsertHKT extends MySqlInsertHKTBase {
@@ -103,8 +102,8 @@ export class MariaDbInsertBase<
 	returning<TSelectedFields extends SelectedFieldsFlat>(
 		fields: TSelectedFields,
 	): MariaDbInsertReturning<this, TDynamic, SelectResultFields<TSelectedFields>>;
-	returning(fields: SelectedFieldsFlat = this.config.table[Table.Symbol.Columns]): unknown {
-		this.config.returning = orderReturning(fields, this.dialect);
+	returning(fields?: SelectedFieldsFlat): unknown {
+		this.config.returning = orderReturning(fields, this.config.table, this.dialect);
 		this.returnsIds = false;
 		return this;
 	}
@@ -116,14 +115,8 @@ export class MariaDbInsertBase<
 	override $returningId(): MySqlInsertReturning<this> {
 		if (this.config.onConflict) throw new DrizzleError({ message: returningIdWithOnDuplicateKeyUpdate });
 
-		const ids: Record<string, MySqlColumn> = {};
-		const columns: Record<string, MySqlColumn & { autoIncrement?: boolean }> = this.config.table[Table.Symbol.Columns];
-		for (const key of Object.keys(columns)) {
-			const column = columns[key]!;
-			if (column.primary && (column.autoIncrement || column.defaultFn !== undefined)) ids[key] = column;
-		}
 		// Without such a column there is no clause, and no row
-		this.config.returning = Object.keys(ids).length > 0 ? orderReturning(ids, this.dialect) : [];
+		this.config.returning = orderReturningIds(this.config.table, this.dialect);
 		this.returnsIds = true;
 		return this as any;
 	}
