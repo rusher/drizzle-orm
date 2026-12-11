@@ -68,21 +68,29 @@ function construct<
 	return db as any;
 }
 
-/** A database on a pool whose connections run {@link mariadbInitSql} when they open, before their own init SQL */
+/**
+ * A database on a pool whose connections run {@link mariadbInitSql} when they open, before their own init SQL, and
+ * are in UTC, unless a time zone is asked for
+ */
 function constructWithPool<TRelations extends AnyRelations>(
 	connection: string | PoolConfig,
 	config?: DrizzleMariaDbConfig<TRelations>,
 ) {
 	if (typeof connection !== 'string') {
 		const initSql = [mariadbInitSql].concat(connection.initSql ?? []);
-		return construct(createPool({ ...connection, initSql }), config, false);
+		// A time zone that is asked for is kept, with the dates the connector reads in it
+		const utc = connection.timezone === undefined ? { timezone: 'Z', utcDates: true } : undefined;
+		return construct(createPool({ ...utc, ...connection, initSql }), config, false);
 	}
 
+	const options: string[] = [];
+	if (!/[?&]timezone=/.test(connection)) options.push('timezone=Z', 'utcDates=true');
 	// One statement fits in a connection string: the one it already has is kept, and its connections are checked
 	const hasOwnInitSql = /[?&]initSql=/.test(connection);
-	const url = hasOwnInitSql
-		? connection
-		: `${connection}${connection.includes('?') ? '&' : '?'}initSql=${encodeURIComponent(mariadbInitSql)}`;
+	if (!hasOwnInitSql) options.push(`initSql=${encodeURIComponent(mariadbInitSql)}`);
+	const url = options.length > 0
+		? `${connection}${connection.includes('?') ? '&' : '?'}${options.join('&')}`
+		: connection;
 	return construct(createPool(url), config, hasOwnInitSql);
 }
 
@@ -95,6 +103,10 @@ function constructWithPool<TRelations extends AnyRelations>(
  * - queries run in the text protocol, the ones prepared with `.prepare()` as server-side prepared statements
  * - `db.execute()` and queries that return no rows return what the connector returns, an `insertId` is a `bigint`.
  *   The `metaAsArray` and `namedPlaceholders` options of the client do not apply to the queries Drizzle sends
+ * - a `Date` is the date and time in UTC, read or written. Connections Drizzle opens are in UTC (`timezone: 'Z'`,
+ *   `utcDates: true`), so that what the server computes, like `now()`, is in UTC too. A client passed as `client`
+ *   is used as it is: create it with these two options
+ * - a `date`, `datetime` or `timestamp` made of zeros is read as `null`
  * - `float` values are rounded to 6 significant digits by the text protocol
  * - `time` values keep 6 fractional digits in server-side prepared statements
  * - rows Drizzle maps are decoded the same whatever the client's own decoding options are (`typeCast`,

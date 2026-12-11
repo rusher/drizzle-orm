@@ -252,6 +252,9 @@ export class MariaDbDialect extends MySqlDialect {
 				collectTo.push(this.jsonKeyChunk(k));
 				buildRqbColumn(tableRef, columns[k], k, true, selection, tableConfig.name, this.codecs, collectTo);
 				// It pushed `<field> as <key>`: a pair has no alias
+				if (collectTo[collectTo.length - 2] !== commonStringChunks[' as ']) {
+					throw new DrizzleError({ message: 'Unexpected shape of a column of a relational query' });
+				}
 				collectTo.length -= 2;
 			}
 

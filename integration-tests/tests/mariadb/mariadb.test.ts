@@ -5,6 +5,7 @@ import {
 	bigint,
 	binary,
 	boolean,
+	date,
 	datetime,
 	decimal,
 	getTableConfig,
@@ -26,6 +27,7 @@ import {
 	serial,
 	setval,
 	text,
+	timestamp,
 	uuid,
 	varchar,
 	vecDistance,
@@ -459,7 +461,7 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		expect(() => insert().onDuplicateKeyUpdate({ set: { sold: true } }).$returningId()).toThrow(refused);
 
 		// Every column of the table, as each database decodes them: the fields are ordered once for each
-		const jit = drizzle({ client: db.$client, jit: true });
+		const jit = drizzle({ client: (db as unknown as { $client: mariadb.Pool }).$client, jit: true });
 		for (const database of [jit, db, jit]) {
 			const [car] = await database.insert(cars).values({ brand: `Tesla ${await database.$count(cars)}`, tags: ['x'] })
 				.returning();
@@ -846,6 +848,141 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		}
 	});
 
+	test('dates are read by the connector in UTC, or from text, to the same values', async ({ client }) => {
+		const events = mariadbTable('mdb_events', {
+			id: int('id').primaryKey(),
+			day: date('day'),
+			at: datetime('at', { fsp: 6 }),
+			seen: timestamp('seen', { fsp: 3 }),
+			atText: datetime('at_text', { mode: 'string', fsp: 6 }),
+		});
+		const notes = mariadbTable('mdb_event_notes', {
+			id: int('id').primaryKey(),
+			eventId: int('event_id').notNull(),
+			at: datetime('at', { fsp: 3 }).notNull(),
+		});
+		const relations = defineRelations({ events, notes }, (r) => ({
+			events: { notes: r.many.notes({ from: r.events.id, to: r.notes.eventId }) },
+			notes: { event: r.one.events({ from: r.notes.eventId, to: r.events.id }) },
+		}));
+		await client.query(
+			'create table mdb_events (id int primary key, day date, at datetime(6), seen timestamp(3) null, '
+				+ 'at_text datetime(6))',
+		);
+		await client.query(
+			'create table mdb_event_notes (id int primary key, event_id int not null, at datetime(3) not null)',
+		);
+
+		// What a query asks the connector for: `Date` values only when every date of its rows is mapped to one
+		const asked: { sql: string; dateStrings?: boolean; utcDates?: boolean }[] = [];
+		const recorder = {
+			query: async (options: typeof asked[number]) => {
+				asked.push(options);
+				return [];
+			},
+		};
+		const recorded = drizzle({ client: recorder as unknown as mariadb.Connection, relations, serverVersion: '11.8.2' });
+		await recorded.select({ id: events.id, day: events.day, at: events.at, seen: events.seen }).from(events);
+		await recorded.select().from(events);
+		await recorded.select({ at: events.at, text: sql<string>`at` }).from(events);
+		await recorded.select({ id: events.id }).from(events);
+		await recorded.select({ at: sql<Date>`max(${events.at})`.mapWith(events.at) }).from(events);
+		await recorded.query.notes.findMany({ with: { event: true } });
+		await recorded.query.events.findMany({ with: { notes: true } });
+		expect(asked.map(({ dateStrings, utcDates }) => ({ dateStrings, utcDates }))).toStrictEqual([
+			{ dateStrings: false, utcDates: true },
+			// A date read as text, a field with no column behind it, no date at all
+			{ dateStrings: true, utcDates: true },
+			{ dateStrings: true, utcDates: true },
+			{ dateStrings: true, utcDates: true },
+			// An expression read as a column, and the table of a relational query: its relations are JSON
+			{ dateStrings: false, utcDates: true },
+			{ dateStrings: false, utcDates: true },
+			{ dateStrings: true, utcDates: true },
+		]);
+
+		const db = drizzle({ connection: connectionConfig(client.database), relations });
+		try {
+			// Connections Drizzle opens are in UTC
+			expect(await db.execute(sql`select @@time_zone as tz`)).toStrictEqual([{ tz: '+00:00' }]);
+
+			const at = new Date('2024-02-29T12:34:56.789Z');
+			await db.insert(events).values([
+				{
+					id: 1,
+					day: new Date('2024-02-29'),
+					at,
+					seen: new Date('2024-02-29T23:30:15.042Z'),
+					atText: '2024-02-29 12:34:56.789123',
+				},
+				{ id: 2 },
+			]);
+			// Zero dates, and a year `Date.UTC()` reads as 1950
+			await client.query(
+				"insert into mdb_events values (3, '0000-00-00', '0000-00-00 00:00:00', null, '0000-00-00 00:00:00'), "
+					+ "(4, '0050-03-04', '0050-03-04 05:06:07.891234', '1970-01-02 00:00:00.5', '0050-03-04 05:06:07.891234')",
+			);
+			await db.insert(notes).values({ id: 1, eventId: 1, at });
+
+			const rows = [
+				{ id: 1, day: new Date('2024-02-29T00:00:00.000Z'), at, seen: new Date('2024-02-29T23:30:15.042Z') },
+				{ id: 2, day: null, at: null, seen: null },
+				{ id: 3, day: null, at: null, seen: null },
+				{
+					id: 4,
+					day: new Date('0050-03-04T00:00:00.000Z'),
+					at: new Date('0050-03-04T05:06:07.891Z'),
+					seen: new Date('1970-01-02T00:00:00.500Z'),
+				},
+			];
+			const texts = ['2024-02-29 12:34:56.789123', null, '0000-00-00 00:00:00.000000', '0050-03-04 05:06:07.891234'];
+			const withText = rows.map((row, i) => ({ ...row, atText: texts[i] }));
+
+			// Read as `Date` by the connector, in both protocols
+			const dates = db.select({ id: events.id, day: events.day, at: events.at, seen: events.seen }).from(events)
+				.orderBy(events.id);
+			expect(await dates).toStrictEqual(rows);
+			expect(await dates.prepare().execute()).toStrictEqual(rows);
+			// Read as text next to a date that stays text: every digit of it is kept
+			const all = db.select().from(events).orderBy(events.id);
+			expect(await all).toStrictEqual(withText);
+			expect(await all.prepare().execute()).toStrictEqual(withText);
+			// And inside the JSON of a relation
+			expect(await db.query.events.findMany({ with: { notes: true }, orderBy: { id: 'asc' } })).toStrictEqual(
+				withText.map((row) => ({ ...row, notes: row.id === 1 ? [{ id: 1, eventId: 1, at }] : [] })),
+			);
+			expect(await db.query.notes.findFirst({ with: { event: true } })).toStrictEqual({
+				id: 1,
+				eventId: 1,
+				at,
+				event: withText[0],
+			});
+
+			// A `Date` given as it is, to no column, is sent in UTC as well
+			const sameAt = db.select({ id: events.id }).from(events).where(sql`${events.at} = ${at}`);
+			expect(await sameAt).toStrictEqual([{ id: 1 }]);
+			expect(await sameAt.prepare().execute()).toStrictEqual([{ id: 1 }]);
+			// And what nothing maps is read in UTC on these connections
+			expect(await db.execute(sql`select at from mdb_events where id = 1`)).toStrictEqual([{ at }]);
+		} finally {
+			await db.$client.end();
+		}
+
+		// A connection string, and a time zone that is asked for
+		const fromUrl = drizzle(mariadbConnectionString());
+		const local = drizzle({ connection: { ...connectionConfig(client.database), timezone: 'local' } });
+		try {
+			expect(await fromUrl.execute(sql`select @@time_zone as tz`)).toStrictEqual([{ tz: '+00:00' }]);
+			expect(await local.execute(sql`select @@time_zone = @@global.time_zone as same`)).toStrictEqual([{ same: 1 }]);
+			// Rows Drizzle maps are the same there
+			expect(await local.select({ at: events.at }).from(events).where(eq(events.id, 1)))
+				.toStrictEqual([{ at: new Date('2024-02-29T12:34:56.789Z') }]);
+		} finally {
+			await fromUrl.$client.end();
+			await local.$client.end();
+		}
+	});
+
 	test('vector column', async ({ db: mysqlDb, client }) => {
 		const documents = mariadbTable('mdb_documents', {
 			id: serial('id').primaryKey(),
@@ -855,17 +992,17 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			id: t.serial('id').primaryKey(),
 			documentId: t.bigint('document_id', { mode: 'number', unsigned: true }).notNull(),
 			embedding: t.vector('embedding', { dimensions: 3 }).notNull(),
-			wide: t.vector('wide', { dimensions: 100 }),
+			wide: t.vector('wide', { dimensions: 200 }),
 		}));
 		const relations = defineRelations({ documents, chunks }, (r) => ({
 			documents: { chunks: r.many.chunks({ from: r.documents.id, to: r.chunks.documentId }) },
 		}));
 		expect([chunks.embedding, chunks.wide].map((column) => column.getSQLType()))
-			.toStrictEqual(['vector(3)', 'vector(100)']);
+			.toStrictEqual(['vector(3)', 'vector(200)']);
 
 		const created = await client.query(
 			'create table mdb_chunks (id serial primary key, document_id bigint unsigned not null, '
-				+ 'embedding vector(3) not null, wide vector(100))',
+				+ 'embedding vector(3) not null, wide vector(200))',
 		).then(() => true, () => false);
 		expect(created).toBe(isMariaDbVersionAtLeast(dialectOf(mysqlDb).serverVersion, { major: 11, minor: 7, patch: 0 }));
 		if (!created) return;
@@ -874,8 +1011,8 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		const db = drizzle({ connection: connectionConfig(client.database), relations });
 		try {
 			await db.insert(documents).values({ title: 'manual' });
-			// Numbers a 32-bit float holds exactly, and three it does not
-			const wide = new Array(100).fill(0).map((_, i) => i / 4 - 10);
+			// Numbers a 32-bit float holds exactly, and three it does not. A long vector is written another way
+			const wide = new Array(200).fill(0).map((_, i) => i / 4 - 10);
 			const rows = [
 				{ id: 1, documentId: 1, embedding: [1, 2.5, -3], wide },
 				{ id: 2, documentId: 1, embedding: [0.1, 0.2, 0.3].map(Math.fround), wide: null },
@@ -1010,7 +1147,8 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		expect(await last()).toStrictEqual([{ last: 1030 }]);
 
 		// Moved forward, not back; with `isUsed: false` the value itself is the next number
-		const move = (...args: Parameters<typeof setval>) => db.select({ at: setval(...args) }).from(sql`dual`);
+		const move = (sequence: typeof orderNumbers, value: number | bigint, options?: { isUsed?: boolean }) =>
+			db.select({ at: setval(sequence, value as number, options) }).from(sql`dual`);
 		expect(await move(orderNumbers, 2000)).toStrictEqual([{ at: 2000 }]);
 		expect(await move(orderNumbers, 1500)).toStrictEqual([{ at: null }]);
 		expect(await next).toStrictEqual([{ number: 2010 }]);

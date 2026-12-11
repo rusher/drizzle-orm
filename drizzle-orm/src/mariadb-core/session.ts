@@ -20,10 +20,15 @@ export abstract class MariaDbSession<
 > extends MySqlAsyncSession<TQueryResult, TRelations> {
 	static override readonly [entityKind]: string = 'MariaDbSession';
 
+	/**
+	 * `dates` tells that the `date`, `datetime` and `timestamp` values of the rows may reach the mapper as `Date`,
+	 * built from the date and time in UTC: see `selectsDates`
+	 */
 	abstract override prepareQuery<T extends MySqlPreparedQueryConfig>(
 		query: Query,
 		mode: 'arrays' | 'objects' | 'raw',
 		mapper?: (rows: any) => any,
+		dates?: boolean,
 	): MariaDbPreparedQuery<T>;
 
 	/**

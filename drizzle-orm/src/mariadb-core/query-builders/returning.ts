@@ -5,31 +5,26 @@ import type { MySqlTable } from '~/mysql-core/table.ts';
 import type { SQL } from '~/sql/sql.ts';
 import { Table } from '~/table.ts';
 import { orderSelectedFields, type RowsMapper } from '~/utils.ts';
+import { selectsDates } from '../dates.ts';
 import type { MariaDbDialect } from '../dialect.ts';
 import type { MariaDbPreparedQuery, MariaDbSession } from '../session.ts';
 
-/** The `returning` clauses of a table that depend on nothing but the table, each with the mapper of its rows */
+/** The `returning` clauses of a table that depend on nothing but the table */
 interface TableReturning {
 	all?: SelectedFieldsOrdered;
 	ids?: SelectedFieldsOrdered;
 }
 
-// Ordered and given a mapper once for a dialect, not for each query
+// Ordered once for a dialect, not for each query
 const tableReturning = new WeakMap<MariaDbDialect, WeakMap<MySqlTable, TableReturning>>();
-const tableMappers = new WeakMap<SelectedFieldsOrdered, RowsMapper<any> | undefined>();
+// The mapper of the rows of a clause, made when a query is first prepared with it: once for a clause of a table
+const mappers = new WeakMap<SelectedFieldsOrdered, RowsMapper<any> | undefined>();
 
 function returningOfTable(table: MySqlTable, dialect: MariaDbDialect): TableReturning {
 	let tables = tableReturning.get(dialect);
 	if (!tables) tableReturning.set(dialect, tables = new WeakMap());
 	let returning = tables.get(table);
 	if (!returning) tables.set(table, returning = {});
-
-	return returning;
-}
-
-function orderForTable(fields: Record<string, MySqlColumn>, dialect: MariaDbDialect): SelectedFieldsOrdered {
-	const returning = orderSelectedFields<MySqlColumn>(fields, undefined, dialect.codecs);
-	if (returning.length > 0) tableMappers.set(returning, dialect.mapperGenerators.rows(returning, undefined));
 
 	return returning;
 }
@@ -46,7 +41,7 @@ export function orderReturning(
 ): SelectedFieldsOrdered {
 	if (fields === undefined) {
 		const cached = returningOfTable(table, dialect);
-		return cached.all ??= orderForTable(table[Table.Symbol.Columns], dialect);
+		return cached.all ??= orderSelectedFields<MySqlColumn>(table[Table.Symbol.Columns], undefined, dialect.codecs);
 	}
 
 	const returning = orderSelectedFields<MySqlColumn>(fields, undefined, dialect.codecs);
@@ -71,7 +66,7 @@ export function orderReturningIds(table: MySqlTable, dialect: MariaDbDialect): S
 		if (column.primary && (column.autoIncrement || column.defaultFn !== undefined)) ids[key] = column;
 	}
 
-	return cached.ids = orderForTable(ids, dialect);
+	return cached.ids = orderSelectedFields<MySqlColumn>(ids, undefined, dialect.codecs);
 }
 
 /** @internal The rows of a `returning` clause, decoded as the rows of a `select` are */
@@ -81,9 +76,10 @@ export function prepareReturning(
 	dialect: MariaDbDialect,
 	returning: SelectedFieldsOrdered,
 ): MariaDbPreparedQuery<any> {
-	return session.prepareQuery(
-		dialect.sqlToQuery(builder.getSQL()),
-		'arrays',
-		tableMappers.get(returning) ?? dialect.mapperGenerators.rows(returning, undefined),
-	);
+	let mapper = mappers.get(returning);
+	if (mapper === undefined && !mappers.has(returning)) {
+		mappers.set(returning, mapper = dialect.mapperGenerators.rows(returning, undefined));
+	}
+
+	return session.prepareQuery(dialect.sqlToQuery(builder.getSQL()), 'arrays', mapper, selectsDates(returning));
 }

@@ -52,11 +52,13 @@ const asValue = (error: unknown): unknown => error;
  * values, but the connector calls it for every value of every row, which makes a large result 3 to 4 times slower
  * to read.
  */
-const decodedRowsOptions = (sql: string, rowsAsArray: boolean): QueryOptions => ({
+const decodedRowsOptions = (sql: string, rowsAsArray: boolean, dates: boolean): QueryOptions => ({
 	sql,
 	rowsAsArray,
-	// `date`, `datetime` and `timestamp` as text: a `Date` would be built in the connection's time zone
-	dateStrings: true,
+	// `date`, `datetime` and `timestamp` as a `Date` of the date and time in UTC, which is what their codecs make
+	// of text, when every date of the rows is mapped to one. As text otherwise: it holds more digits than a `Date`
+	dateStrings: !dates,
+	utcDates: true,
 	// `bigint` as a number in the safe integer range (e.g. `count(*)`), as exact text outside of it
 	supportBigNumbers: true,
 	bigNumberStrings: false,
@@ -241,6 +243,7 @@ export class MariaDbDriverSession<
 		query: Query,
 		mode: 'arrays' | 'objects' | 'raw',
 		mapper?: AnyMySqlMapper,
+		dates = false,
 	): MariaDbPreparedQuery<T> {
 		const { client, pool } = this;
 		const rowsAsArray = mode === 'arrays';
@@ -249,7 +252,7 @@ export class MariaDbDriverSession<
 		// Values nothing maps are decoded as the client decodes them. What a result is made of is not the client's:
 		// parameters are positional, and a result comes without its metadata
 		const options: QueryOptions = decoded
-			? decodedRowsOptions(query.sql, rowsAsArray)
+			? decodedRowsOptions(query.sql, rowsAsArray, dates)
 			: mode !== 'raw'
 			? { sql: query.sql, rowsAsArray, metaAsArray: false, nestTables: false, namedPlaceholders: false }
 			: mapper !== undefined
@@ -285,13 +288,39 @@ export class MariaDbDriverSession<
 
 	/**
 	 * @internal
-	 * Opens a transaction or a savepoint without waiting for the answer: the statement is given to the connector when
-	 * this is called, so the connector sends it ahead of the first statement of the transaction, with no round trip in
-	 * between. Resolves with the error of the statement, if any: it is thrown once the transaction has run. The server
-	 * only refuses such a statement when it refuses what follows too, as on a lost connection
+	 * Opens a transaction or a savepoint without waiting for the answer: each statement is given to the connector
+	 * when this is called, so the connector sends them in this order ahead of the first statement of the
+	 * transaction, with no round trip in between. Resolves with the error of the statements, if any, for `within`.
+	 * The server only refuses such a statement when it refuses what follows too, as on a lost connection
 	 */
-	open(statement: string): Promise<unknown> {
-		return this.control(statement).then(noError, asValue);
+	open(...statements: string[]): Promise<unknown> {
+		return Promise.all(statements.map((statement) => this.control(statement))).then(noError, asValue);
+	}
+
+	/**
+	 * @internal
+	 * Runs what a transaction or a savepoint is made of, then closes it: with `commit`, or with `rollback` when it
+	 * failed or was not opened. With `wait`, nothing runs before the server has opened it
+	 */
+	async within<T>(
+		opened: Promise<unknown>,
+		transaction: () => Promise<T>,
+		commit: string,
+		rollback: string,
+		wait?: boolean,
+	): Promise<T> {
+		try {
+			if (wait && (await opened) !== undefined) throw await opened;
+			const result = await transaction();
+			const refused = await opened;
+			if (refused !== undefined) throw refused;
+			await this.control(commit);
+			return result;
+		} catch (err) {
+			await this.control(rollback).catch(() => {});
+			// What failed in a transaction that was not opened failed because of that
+			throw (await opened) ?? err;
+		}
 	}
 
 	override async transaction<T>(
@@ -310,28 +339,15 @@ export class MariaDbDriverSession<
 			this.relations,
 			0,
 		);
-		let opened: Promise<unknown> | undefined;
 		try {
 			const set = config && this.getSetTransactionSQL(config);
 			const start = config && this.getStartTransactionSQL(config);
 			const begin = start ? this.dialect.sqlToQuery(start).sql : 'begin';
-			if (set) {
-				// The server may refuse an isolation level, and nothing is to run at another one: both statements are
-				// sent at once, in this order, and answered before the transaction runs
-				await Promise.all([session.control(this.dialect.sqlToQuery(set).sql), session.control(begin)]);
-			} else {
-				opened = session.open(begin);
-			}
+			// The server may refuse an isolation level, and nothing is to run at another one: with one, the transaction
+			// waits for both statements to be answered
+			const opened = set ? session.open(this.dialect.sqlToQuery(set).sql, begin) : session.open(begin);
 
-			const result = await transaction(tx);
-			const refused = await opened;
-			if (refused !== undefined) throw refused;
-			await session.control('commit');
-			return result;
-		} catch (err) {
-			await session.control('rollback').catch(() => {});
-			// What failed in a transaction that was not opened failed because of that
-			throw (await opened) ?? err;
+			return await session.within(opened, () => transaction(tx), 'commit', 'rollback', set !== undefined);
 		} finally {
 			if (pool) await (session.client as PoolConnection).release();
 		}
@@ -343,7 +359,7 @@ export class MariaDbDriverTransaction<
 > extends MariaDbTransaction<MariaDbQueryResultHKT, TRelations> {
 	static override readonly [entityKind]: string = 'MariaDbDriverTransaction';
 
-	override async transaction<T>(
+	override transaction<T>(
 		transaction: (tx: MariaDbDriverTransaction<TRelations>) => Promise<T>,
 	): Promise<T> {
 		const savepointName = `sp${this.nestedIndex + 1}`;
@@ -354,17 +370,13 @@ export class MariaDbDriverTransaction<
 			this.relations,
 			this.nestedIndex + 1,
 		);
-		const opened = session.open(`savepoint ${savepointName}`);
-		try {
-			const result = await transaction(tx);
-			const refused = await opened;
-			if (refused !== undefined) throw refused;
-			await session.control(`release savepoint ${savepointName}`);
-			return result;
-		} catch (err) {
-			await session.control(`rollback to savepoint ${savepointName}`).catch(() => {});
-			throw (await opened) ?? err;
-		}
+
+		return session.within(
+			session.open(`savepoint ${savepointName}`),
+			() => transaction(tx),
+			`release savepoint ${savepointName}`,
+			`rollback to savepoint ${savepointName}`,
+		);
 	}
 }
 

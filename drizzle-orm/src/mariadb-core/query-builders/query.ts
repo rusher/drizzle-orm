@@ -1,6 +1,7 @@
 import { entityKind } from '~/entity.ts';
 import { MySqlAsyncRelationalQuery } from '~/mysql-core/async/query.ts';
 import { applyMixins } from '~/utils.ts';
+import { queriesDates } from '../dates.ts';
 import type { MariaDbPreparedQuery, MariaDbSession } from '../session.ts';
 import { MariaDbRunnableQuery } from './runnable.ts';
 
@@ -22,7 +23,7 @@ export class MariaDbRelationalQuery<TResult> extends MySqlAsyncRelationalQuery<T
 			selection: query.selection,
 		});
 
-		return this.session.prepareQuery(builtQuery, 'arrays', mapper);
+		return this.session.prepareQuery(builtQuery, 'arrays', mapper, queriesDates(query.selection));
 	}
 }
 
