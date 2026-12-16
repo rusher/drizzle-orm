@@ -271,11 +271,6 @@ export class MariaDbDriverSession<
 		if (mode !== 'raw') {
 			return { sql, rowsAsArray: mode === 'arrays', metaAsArray: false, nestTables: false, namedPlaceholders: false };
 		}
-		// What a mapper reads of the outcome of a statement
-		if (mapper !== undefined) {
-			return { sql, insertIdAsNumber: true, utcDates: true, metaAsArray: false, namedPlaceholders: false };
-		}
-
 		// A statement of a builder: a `Date` among its parameters is sent as every builder sends it
 		return dates !== undefined
 			? { sql, utcDates: true, metaAsArray: false, namedPlaceholders: false }

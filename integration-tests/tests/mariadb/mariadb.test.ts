@@ -1029,7 +1029,14 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			expect(await fromUrl.execute(noon)).toStrictEqual([{ at: new Date('2024-02-29T12:34:56.789Z') }]);
 			// What nothing maps is read as the connection string asks
 			expect(await localDates.execute(sql`select @@time_zone as tz`)).toStrictEqual([{ tz: '+00:00' }]);
-			expect(await localDates.execute(noon)).toStrictEqual([{ at: new Date(2024, 1, 29, 12, 34, 56, 789) }]);
+			// In a time zone that is not UTC, whatever the one of the process is
+			const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+			process.env['TZ'] = 'America/New_York';
+			try {
+				expect(await localDates.execute(noon)).toStrictEqual([{ at: new Date('2024-02-29T17:34:56.789Z') }]);
+			} finally {
+				process.env['TZ'] = timeZone;
+			}
 			expect(await local.execute(sql`select @@time_zone = @@global.time_zone as same`)).toStrictEqual([{ same: 1 }]);
 			// Rows Drizzle maps are the same there
 			expect(await local.select({ at: events.at }).from(events).where(eq(events.id, 1)))

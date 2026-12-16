@@ -78,9 +78,12 @@ function constructWithPool<TRelations extends AnyRelations>(
 ) {
 	if (typeof connection !== 'string') {
 		const initSql = [mariadbInitSql].concat(connection.initSql ?? []);
-		// A time zone that is asked for is kept, with the dates the connector reads in it
-		const utc = connection.timezone === undefined ? { timezone: 'Z', utcDates: true } : undefined;
-		return construct(createPool({ ...utc, ...connection, initSql }), config, false);
+		// A time zone that is asked for is kept, with the dates the connector reads in it. An option may be there with
+		// no value
+		const utc = connection.timezone === undefined
+			? { timezone: 'Z', utcDates: connection.utcDates ?? true }
+			: undefined;
+		return construct(createPool({ ...connection, ...utc, initSql }), config, false);
 	}
 
 	const options: string[] = [];

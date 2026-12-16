@@ -47,6 +47,7 @@
 		"orm",
 		"pg",
 		"mysql",
+		"mariadb",
 		"singlestore",
 		"postgresql",
 		"postgres",

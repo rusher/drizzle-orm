@@ -140,15 +140,20 @@ export class MariaDbInsertBase<
 	/** @internal */
 	override _prepare(): MariaDbPreparedQuery<any> {
 		const { returning } = this.config;
-		// Without rows to return, the mapper of the MySQL builder gives the same empty result. With some, they are
-		// the rows of a `returning` clause: ids are not deduced from the first inserted one
+		// Rows are the ones of a `returning` clause: ids are not deduced from the first inserted one
 		if (returning?.length) return prepareReturning(this, this.session, this.dialect, returning);
 
-		const { sql, generatedIds } = this.dialect.buildInsertQuery(this.config);
-		const mapper = this.dialect.mapperGenerators.$returning(returning, generatedIds);
-		return this.session.prepareQuery(this.dialect.sqlToQuery(sql), 'raw', mapper, false);
+		// `$returningId()` of a table with no id to return has no clause, and no row
+		return this.session.prepareQuery(
+			this.dialect.sqlToQuery(this.getSQL()),
+			'raw',
+			returning ? noRows : undefined,
+			false,
+		);
 	}
 }
+
+const noRows = (): never[] => [];
 
 const returningIdWithOnDuplicateKeyUpdate =
 	'`$returningId` cannot be used with `onDuplicateKeyUpdate`: use `returning`, which returns the updated rows too';
