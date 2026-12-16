@@ -16,6 +16,7 @@ import type {
 import type { AnyRelations } from '~/relations.ts';
 import { fillPlaceholders } from '~/sql/sql.ts';
 import type { Query } from '~/sql/sql.ts';
+import { mariadbCodecs } from './codecs.ts';
 
 /** A client `drizzle()` takes: a pool, or one connection */
 export type MariaDbClient = Pool | Connection;
@@ -196,6 +197,8 @@ export class MariaDbDriverSession<
 	private logger: Logger;
 	/** The client when it is a pool */
 	private pool: Pool | undefined;
+	/** Whether the codecs of dates are the driver's own, which take a `Date` as well as text */
+	private nativeDates: boolean;
 
 	constructor(
 		private client: MariaDbClient,
@@ -208,6 +211,10 @@ export class MariaDbDriverSession<
 		super(dialect);
 		this.logger = options.logger ?? new NoopLogger();
 		this.pool = 'getConnection' in client ? client : undefined;
+		const { codecs } = dialect.codecs;
+		this.nativeDates = codecs.date?.normalize === mariadbCodecs.date!.normalize
+			&& codecs.datetime?.normalize === mariadbCodecs.datetime!.normalize
+			&& codecs.timestamp?.normalize === mariadbCodecs.timestamp!.normalize;
 
 		// An open connection already knows its server
 		if (!server.resolved && this.pool === undefined) readServerInfo((client as Connection).info, dialect);
@@ -218,8 +225,9 @@ export class MariaDbDriverSession<
 		if (server.resolved) return undefined;
 
 		return server.pending ??= this.resolveServer().then(
-			() => {
-				server.resolved = true;
+			(resolved) => {
+				server.resolved = resolved;
+				if (!resolved) server.pending = undefined;
 			},
 			(error) => {
 				server.pending = undefined;
@@ -228,42 +236,62 @@ export class MariaDbDriverSession<
 		);
 	}
 
-	private async resolveServer(): Promise<void> {
+	/** Whether the server could be asked: a pool that gives no connection is left for the query to report */
+	private async resolveServer(): Promise<boolean> {
 		const { pool } = this;
-		const connection = pool ? await pool.getConnection() : this.client as Connection;
+		let connection: Connection;
+		try {
+			connection = pool ? await pool.getConnection() : this.client as Connection;
+		} catch {
+			return false;
+		}
 		try {
 			readServerInfo(connection.info, this.dialect);
 			if (this.options.checkGroupConcatMaxLen) await warnIfGroupConcatIsLimited(connection);
 		} finally {
 			if (pool) await (connection as PoolConnection).release();
 		}
+
+		return true;
+	}
+
+	/** The options of the connector for a query, see `prepareQuery` for `dates` */
+	private queryOptions(
+		sql: string,
+		mode: 'arrays' | 'objects' | 'raw',
+		mapper: AnyMySqlMapper | undefined,
+		dates: boolean | undefined,
+	): QueryOptions {
+		// Rows read for a mapper are decoded by codecs, from one form whatever the client's options are
+		if (mapper !== undefined && mode !== 'raw') {
+			return decodedRowsOptions(sql, mode === 'arrays', dates === true && this.nativeDates);
+		}
+		// Values nothing maps are decoded as the client decodes them. What a result is made of is not the client's:
+		// parameters are positional, and a result comes without its metadata
+		if (mode !== 'raw') {
+			return { sql, rowsAsArray: mode === 'arrays', metaAsArray: false, nestTables: false, namedPlaceholders: false };
+		}
+		// What a mapper reads of the outcome of a statement
+		if (mapper !== undefined) {
+			return { sql, insertIdAsNumber: true, utcDates: true, metaAsArray: false, namedPlaceholders: false };
+		}
+
+		// A statement of a builder: a `Date` among its parameters is sent as every builder sends it
+		return dates !== undefined
+			? { sql, utcDates: true, metaAsArray: false, namedPlaceholders: false }
+			: { sql, metaAsArray: false, namedPlaceholders: false };
 	}
 
 	prepareQuery<T extends MySqlPreparedQueryConfig>(
 		query: Query,
 		mode: 'arrays' | 'objects' | 'raw',
 		mapper?: AnyMySqlMapper,
-		dates = false,
+		dates?: boolean,
 	): MariaDbPreparedQuery<T> {
-		const { client, pool } = this;
-		const rowsAsArray = mode === 'arrays';
-		// Rows read for a mapper are decoded by codecs, from one form whatever the client's options are
-		const decoded = mapper !== undefined && mode !== 'raw';
-		// Values nothing maps are decoded as the client decodes them. What a result is made of is not the client's:
-		// parameters are positional, and a result comes without its metadata
-		const options: QueryOptions = decoded
-			? decodedRowsOptions(query.sql, rowsAsArray, dates)
-			: mode !== 'raw'
-			? { sql: query.sql, rowsAsArray, metaAsArray: false, nestTables: false, namedPlaceholders: false }
-			: mapper !== undefined
-			// What a mapper reads of the outcome of a statement
-			? { sql: query.sql, insertIdAsNumber: true, metaAsArray: false, namedPlaceholders: false }
-			: { sql: query.sql, metaAsArray: false, namedPlaceholders: false };
-
 		return new MariaDbDriverPreparedQuery<T>(
-			client,
-			pool,
-			options,
+			this.client,
+			this.pool,
+			this.queryOptions(query.sql, mode, mapper, dates),
 			query,
 			mapper,
 			mode,
@@ -288,13 +316,16 @@ export class MariaDbDriverSession<
 
 	/**
 	 * @internal
-	 * Opens a transaction or a savepoint without waiting for the answer: each statement is given to the connector
-	 * when this is called, so the connector sends them in this order ahead of the first statement of the
+	 * Opens a transaction or a savepoint without waiting for the answer: its one or two statements are given to the
+	 * connector when this is called, so the connector sends them in this order ahead of the first statement of the
 	 * transaction, with no round trip in between. Resolves with the error of the statements, if any, for `within`.
 	 * The server only refuses such a statement when it refuses what follows too, as on a lost connection
 	 */
-	open(...statements: string[]): Promise<unknown> {
-		return Promise.all(statements.map((statement) => this.control(statement))).then(noError, asValue);
+	open(first: string, second?: string): Promise<unknown> {
+		const opening = second === undefined
+			? this.control(first)
+			: Promise.all([this.control(first), this.control(second)]);
+		return opening.then(noError, asValue);
 	}
 
 	/**
@@ -310,9 +341,10 @@ export class MariaDbDriverSession<
 		wait?: boolean,
 	): Promise<T> {
 		try {
-			if (wait && (await opened) !== undefined) throw await opened;
+			let refused = wait ? await opened : undefined;
+			if (refused !== undefined) throw refused;
 			const result = await transaction();
-			const refused = await opened;
+			refused = await opened;
 			if (refused !== undefined) throw refused;
 			await this.control(commit);
 			return result;
@@ -413,7 +445,8 @@ async function warnIfGroupConcatIsLimited(connection: Connection): Promise<void>
 	console.warn(
 		`MariaDB cuts json_arrayagg() results longer than group_concat_max_len, ${row.len} bytes on this connection: `
 			+ `a relational query loading more than that for a relation fails or loses rows. `
-			+ `Add "${mariadbInitSql}" to the \`initSql\` option of the client passed to drizzle()`,
+			+ `Add "${mariadbInitSql}" to the \`initSql\` option of its client: a list of statements in a configuration `
+			+ `object, as a connection string holds one`,
 	);
 }
 

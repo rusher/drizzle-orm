@@ -95,7 +95,7 @@ export class MariaDbUpdateBase<
 		const { returning } = this.config;
 		return returning
 			? prepareReturning(this, this.session, this.dialect, returning)
-			: super._prepare() as MariaDbPreparedQuery<any>;
+			: this.session.prepareQuery(this.dialect.sqlToQuery(this.getSQL()), 'raw', undefined, false);
 	}
 }
 

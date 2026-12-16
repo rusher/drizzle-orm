@@ -103,7 +103,7 @@ for db in "$@"; do
     postgres18)           wait_tcp 127.0.0.1 "$DRIZZLE_PORT_POSTGRES18" "postgres" ;;
     postgres17)           wait_tcp 127.0.0.1 "$DRIZZLE_PORT_POSTGRES17" "postgres" ;;
     postgres16)           wait_tcp 127.0.0.1 "$DRIZZLE_PORT_POSTGRES16" "postgres" ;;
-    mariadb)              wait_tcp 127.0.0.1 "$DRIZZLE_PORT_MARIADB" "mariadb" ;;
+    mariadb)              wait_tcp 127.0.0.1 "$DRIZZLE_PORT_MARIADB" "mariadb"; wait_till_ready mariadb "mariadb" ;;
     mysql)                wait_tcp 127.0.0.1 "$DRIZZLE_PORT_MYSQL" "mysql"; wait_till_ready mysql "mysql" ;;
     singlestore)          wait_tcp 127.0.0.1 "$DRIZZLE_PORT_SINGLESTORE" "singlestore" ;;
     clickhouse)           wait_tcp 127.0.0.1 "$DRIZZLE_PORT_CLICKHOUSE" "clickhouse" ;;

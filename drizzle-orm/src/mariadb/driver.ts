@@ -84,7 +84,10 @@ function constructWithPool<TRelations extends AnyRelations>(
 	}
 
 	const options: string[] = [];
-	if (!/[?&]timezone=/.test(connection)) options.push('timezone=Z', 'utcDates=true');
+	if (!/[?&]timezone=/.test(connection)) {
+		options.push('timezone=Z');
+		if (!/[?&]utcDates=/.test(connection)) options.push('utcDates=true');
+	}
 	// One statement fits in a connection string: the one it already has is kept, and its connections are checked
 	const hasOwnInitSql = /[?&]initSql=/.test(connection);
 	if (!hasOwnInitSql) options.push(`initSql=${encodeURIComponent(mariadbInitSql)}`);
@@ -99,13 +102,15 @@ function constructWithPool<TRelations extends AnyRelations>(
  * - SQL depends on the version of the MariaDB server: it is read from the first connection, see `serverVersion`
  * - connections Drizzle opens raise `group_concat_max_len` to `max_allowed_packet` for the session (`initSql`), as
  *   MariaDB cuts the `json_arrayagg()` results of relational queries at it. A client passed as `client` is only
- *   checked once: add `set session group_concat_max_len = @@max_allowed_packet` to its `initSql`
+ *   checked once, and not when `serverVersion` is set, as its server is asked nothing: add
+ *   `set session group_concat_max_len = @@max_allowed_packet` to its `initSql`
  * - queries run in the text protocol, the ones prepared with `.prepare()` as server-side prepared statements
  * - `db.execute()` and queries that return no rows return what the connector returns, an `insertId` is a `bigint`.
  *   The `metaAsArray` and `namedPlaceholders` options of the client do not apply to the queries Drizzle sends
- * - a `Date` is the date and time in UTC, read or written. Connections Drizzle opens are in UTC (`timezone: 'Z'`,
- *   `utcDates: true`), so that what the server computes, like `now()`, is in UTC too. A client passed as `client`
- *   is used as it is: create it with these two options
+ * - a `Date` is the date and time in UTC, read or written, in every query of a builder. Connections Drizzle opens
+ *   are in UTC (`timezone: 'Z'`, `utcDates: true`), so that what the server computes, like `now()`, and what
+ *   `db.execute()` reads or sends are in UTC too. A client passed as `client` is used as it is: create it with
+ *   these two options
  * - a `date`, `datetime` or `timestamp` made of zeros is read as `null`
  * - `float` values are rounded to 6 significant digits by the text protocol
  * - `time` values keep 6 fractional digits in server-side prepared statements

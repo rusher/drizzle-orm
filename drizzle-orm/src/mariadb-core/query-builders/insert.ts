@@ -142,9 +142,11 @@ export class MariaDbInsertBase<
 		const { returning } = this.config;
 		// Without rows to return, the mapper of the MySQL builder gives the same empty result. With some, they are
 		// the rows of a `returning` clause: ids are not deduced from the first inserted one
-		return returning?.length
-			? prepareReturning(this, this.session, this.dialect, returning)
-			: super._prepare() as MariaDbPreparedQuery<any>;
+		if (returning?.length) return prepareReturning(this, this.session, this.dialect, returning);
+
+		const { sql, generatedIds } = this.dialect.buildInsertQuery(this.config);
+		const mapper = this.dialect.mapperGenerators.$returning(returning, generatedIds);
+		return this.session.prepareQuery(this.dialect.sqlToQuery(sql), 'raw', mapper, false);
 	}
 }
 

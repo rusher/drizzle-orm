@@ -65,6 +65,10 @@ export interface MariaDbBitConfig {
 /**
  * The `bit` type: a fixed number of bits, a string of `0` and `1` of that length in the application.
  *
+ * The server sends what it computes from a `bit` column as a number in text where a column is sent as bytes:
+ * `min()` and `max()` with no `group by`, `coalesce()`, a scalar subquery. Read such an expression as a number,
+ * ``sql<number>`cast(max(${devices.flags}) as unsigned)` ``, not as the column.
+ *
  * @example
  * ```ts
  * const devices = mariadbTable('devices', { flags: bit({ length: 8 }) });

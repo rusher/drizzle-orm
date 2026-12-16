@@ -1,6 +1,6 @@
 import 'dotenv/config';
-import { count, defineRelations, desc, eq, gt, is, type SQL, sql } from 'drizzle-orm';
-import { drizzle, type MariaDbDriverDatabase, mariadbInitSql } from 'drizzle-orm/mariadb';
+import { count, defineRelations, desc, DrizzleQueryError, eq, gt, is, type SQL, sql } from 'drizzle-orm';
+import { drizzle, mariadbCodecs, type MariaDbDriverDatabase, mariadbInitSql } from 'drizzle-orm/mariadb';
 import {
 	bigint,
 	binary,
@@ -689,6 +689,19 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		}
 	});
 
+	test('a pool that gives no connection fails a query as every failed query', async () => {
+		const pool = mariadb.createPool({ ...connectionConfig(), port: 1, acquireTimeout: 300, connectTimeout: 300 });
+		try {
+			const db = drizzle({ client: pool });
+			// The version of the server could not be read: the query is what fails, and the next one asks again
+			await expect(one(db)).rejects.toThrow(DrizzleQueryError);
+			await expect(one(db)).rejects.toThrow(DrizzleQueryError);
+			await expect(db.execute(sql`select 1`)).rejects.toThrow(DrizzleQueryError);
+		} finally {
+			await pool.end();
+		}
+	});
+
 	test('pools drizzle creates raise group_concat_max_len, next to the init SQL they are given', async () => {
 		const isRaised = sql`select @@group_concat_max_len = @@max_allowed_packet as raised, @mdb_own as own`;
 
@@ -889,6 +902,23 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		await recorded.select({ at: sql<Date>`max(${events.at})`.mapWith(events.at) }).from(events);
 		await recorded.query.notes.findMany({ with: { event: true } });
 		await recorded.query.events.findMany({ with: { notes: true } });
+		await recorded.select({ at: events.at, json: sql.jsonObject({ at: events.at }) }).from(events);
+		await recorded.insert(notes).values({ id: 1, eventId: 1, at: new Date() });
+		await recorded.update(notes).set({ eventId: 2 });
+		await recorded.delete(notes);
+		await recorded.execute(sql`select 1`);
+		// Codecs that are not the driver's own are given text
+		const textCodecs = {
+			...mariadbCodecs,
+			datetime: { ...mariadbCodecs.datetime, normalize: (value: string) => new Date(`${value.replace(' ', 'T')}Z`) },
+		};
+		await drizzle({ client: recorder as unknown as mariadb.Connection, codecs: textCodecs, serverVersion: '11.8.2' })
+			.select({ id: events.id, at: events.at }).from(events);
+		await drizzle({
+			client: recorder as unknown as mariadb.Connection,
+			codecs: { ...mariadbCodecs },
+			serverVersion: '11.8.2',
+		}).select({ id: events.id, at: events.at }).from(events);
 		expect(asked.map(({ dateStrings, utcDates }) => ({ dateStrings, utcDates }))).toStrictEqual([
 			{ dateStrings: false, utcDates: true },
 			// A date read as text, a field with no column behind it, no date at all
@@ -899,6 +929,15 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 			{ dateStrings: false, utcDates: true },
 			{ dateStrings: false, utcDates: true },
 			{ dateStrings: true, utcDates: true },
+			// JSON is text whatever dates are read as
+			{ dateStrings: false, utcDates: true },
+			// A statement of a builder sends a `Date` in UTC as well. `execute()` is the client's
+			{ dateStrings: undefined, utcDates: true },
+			{ dateStrings: undefined, utcDates: true },
+			{ dateStrings: undefined, utcDates: true },
+			{ dateStrings: undefined, utcDates: undefined },
+			{ dateStrings: true, utcDates: true },
+			{ dateStrings: false, utcDates: true },
 		]);
 
 		const db = drizzle({ connection: connectionConfig(client.database), relations });
@@ -958,6 +997,17 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 				event: withText[0],
 			});
 
+			// Next to JSON, where a date is text
+			expect(
+				await db.select({ id: events.id, at: events.at, json: sql.jsonObject({ at: events.at, day: events.day }) })
+					.from(events).where(eq(events.id, 1)),
+			).toStrictEqual([{ id: 1, at, json: { at, day: new Date('2024-02-29T00:00:00.000Z') } }]);
+			// And by codecs that only take text
+			expect(
+				await drizzle({ client: db.$client, codecs: textCodecs }).select({ id: events.id, at: events.at }).from(events)
+					.where(eq(events.id, 1)),
+			).toStrictEqual([{ id: 1, at }]);
+
 			// A `Date` given as it is, to no column, is sent in UTC as well
 			const sameAt = db.select({ id: events.id }).from(events).where(sql`${events.at} = ${at}`);
 			expect(await sameAt).toStrictEqual([{ id: 1 }]);
@@ -969,16 +1019,31 @@ describe.skipIf(!process.env['MARIADB_CONNECTION_STRING'])('mariadb', () => {
 		}
 
 		// A connection string, and a time zone that is asked for
-		const fromUrl = drizzle(mariadbConnectionString());
+		const url = mariadbConnectionString();
+		const fromUrl = drizzle(url);
+		const localDates = drizzle(`${url}${url.includes('?') ? '&' : '?'}utcDates=false`);
 		const local = drizzle({ connection: { ...connectionConfig(client.database), timezone: 'local' } });
+		const noon = sql`select cast('2024-02-29 12:34:56.789' as datetime(3)) as at`;
 		try {
 			expect(await fromUrl.execute(sql`select @@time_zone as tz`)).toStrictEqual([{ tz: '+00:00' }]);
+			expect(await fromUrl.execute(noon)).toStrictEqual([{ at: new Date('2024-02-29T12:34:56.789Z') }]);
+			// What nothing maps is read as the connection string asks
+			expect(await localDates.execute(sql`select @@time_zone as tz`)).toStrictEqual([{ tz: '+00:00' }]);
+			expect(await localDates.execute(noon)).toStrictEqual([{ at: new Date(2024, 1, 29, 12, 34, 56, 789) }]);
 			expect(await local.execute(sql`select @@time_zone = @@global.time_zone as same`)).toStrictEqual([{ same: 1 }]);
 			// Rows Drizzle maps are the same there
 			expect(await local.select({ at: events.at }).from(events).where(eq(events.id, 1)))
 				.toStrictEqual([{ at: new Date('2024-02-29T12:34:56.789Z') }]);
+			// And a `Date` a statement is given as it is, is sent in UTC
+			const at = new Date('2024-02-29T12:34:56.789Z');
+			await local.update(events).set({ day: null }).where(sql`${events.at} = ${at}`);
+			expect(await local.select({ id: events.id }).from(events).where(sql`${events.at} = ${at} and day is null`))
+				.toStrictEqual([{ id: 1 }]);
+			await local.delete(notes).where(sql`${notes.at} = ${at}`);
+			expect(await local.$count(notes)).toBe(0);
 		} finally {
 			await fromUrl.$client.end();
+			await localDates.$client.end();
 			await local.$client.end();
 		}
 	});

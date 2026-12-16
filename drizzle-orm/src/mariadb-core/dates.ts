@@ -26,12 +26,17 @@ function columnDates(column: { codec?: string | undefined }): boolean | undefine
  * Whether a client may read the dates of the rows of a selection as `Date`, built from the date and time in UTC as
  * the codecs of these types build them from text: every field is a column, at least one of them a `date`,
  * `datetime` or `timestamp` read as a `Date`, and none is read as text. A field with no column behind it is read as
- * the client sends it, which is text for a date
+ * the client sends it, which is text for a date. JSON does not count: it is text either way
  */
 export function selectsDates(fields: SelectedFieldsOrdered): boolean {
 	let dates = false;
 	for (let i = 0; i < fields.length; i++) {
-		const { column, codecOverride } = fields[i]!;
+		const field = fields[i]!;
+		// A JSON object or array is text, where a date is text too
+		if (field.fieldType === 'JsonObject' || field.fieldType === 'JsonArray') continue;
+		if (field.fieldType === 'Subquery' && (field.selection !== undefined || field.element !== undefined)) continue;
+
+		const { column, codecOverride } = field;
 		if (column === undefined || codecOverride !== undefined) return false;
 
 		const read = columnDates(column);

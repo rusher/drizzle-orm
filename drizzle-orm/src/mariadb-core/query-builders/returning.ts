@@ -18,7 +18,7 @@ interface TableReturning {
 // Ordered once for a dialect, not for each query
 const tableReturning = new WeakMap<MariaDbDialect, WeakMap<MySqlTable, TableReturning>>();
 // The mapper of the rows of a clause, made when a query is first prepared with it: once for a clause of a table
-const mappers = new WeakMap<SelectedFieldsOrdered, RowsMapper<any> | undefined>();
+const mappers = new WeakMap<SelectedFieldsOrdered, { mapper: RowsMapper<any> | undefined; dates: boolean }>();
 
 function returningOfTable(table: MySqlTable, dialect: MariaDbDialect): TableReturning {
 	let tables = tableReturning.get(dialect);
@@ -76,10 +76,11 @@ export function prepareReturning(
 	dialect: MariaDbDialect,
 	returning: SelectedFieldsOrdered,
 ): MariaDbPreparedQuery<any> {
-	let mapper = mappers.get(returning);
-	if (mapper === undefined && !mappers.has(returning)) {
-		mappers.set(returning, mapper = dialect.mapperGenerators.rows(returning, undefined));
+	let read = mappers.get(returning);
+	if (read === undefined) {
+		read = { mapper: dialect.mapperGenerators.rows(returning, undefined), dates: selectsDates(returning) };
+		mappers.set(returning, read);
 	}
 
-	return session.prepareQuery(dialect.sqlToQuery(builder.getSQL()), 'arrays', mapper, selectsDates(returning));
+	return session.prepareQuery(dialect.sqlToQuery(builder.getSQL()), 'arrays', read.mapper, read.dates);
 }

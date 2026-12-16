@@ -21,8 +21,8 @@ export abstract class MariaDbSession<
 	static override readonly [entityKind]: string = 'MariaDbSession';
 
 	/**
-	 * `dates` tells that the `date`, `datetime` and `timestamp` values of the rows may reach the mapper as `Date`,
-	 * built from the date and time in UTC: see `selectsDates`
+	 * `dates` is given by the query builders, not by `execute()`: `true` when the `date`, `datetime` and `timestamp`
+	 * values of the rows may reach the mapper as `Date`, built from the date and time in UTC, see `selectsDates`
 	 */
 	abstract override prepareQuery<T extends MySqlPreparedQueryConfig>(
 		query: Query,

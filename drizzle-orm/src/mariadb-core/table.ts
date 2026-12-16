@@ -32,6 +32,7 @@ export function mariadbTableWithSchema<TSchemaName extends string | undefined>(
 		)) as MariaDbTableFn<TSchemaName>;
 }
 
+/** @internal */
 export function mariadbTableWithCasing(casing: Casing | undefined): MariaDbTableFn {
 	return mariadbTableWithSchema(undefined, casing);
 }

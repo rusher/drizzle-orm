@@ -23,7 +23,7 @@ for (let byte = 0; byte < 256; byte++) byteBits[byte] = byte.toString(2).padStar
 
 /**
  * A `date`, `datetime` or `timestamp`. The connector reads it as a `Date` of the date and time in UTC (`utcDates`)
- * when every date of a query is mapped to one, see `readsDates`. It is text otherwise, and inside JSON, which
+ * when every date of a query is mapped to one, see `selectsDates`. It is text otherwise, and inside JSON, which
  * `Date` reads to the same value. A date of zeros is `null`, as the connector reads it
  */
 const dateCodec = (codec: Codec | undefined): Codec => {
