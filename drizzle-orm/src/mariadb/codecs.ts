@@ -17,6 +17,10 @@ const vectorFromBytes = (bytes: Buffer): number[] => {
 	return vector;
 };
 
+/** The bits of a byte, for each of its 256 values */
+const byteBits = new Array<string>(256);
+for (let byte = 0; byte < 256; byte++) byteBits[byte] = byte.toString(2).padStart(8, '0');
+
 /**
  * A `date`, `datetime` or `timestamp`. The connector reads it as a `Date` of the date and time in UTC (`utcDates`)
  * when every date of a query is mapped to one, see `selectsDates`. It is text otherwise, and inside JSON, which
@@ -45,6 +49,16 @@ export const mariadbCodecs: MariaDbCodecs = {
 	date: dateCodec(mysql2Codecs.date),
 	datetime: dateCodec(mysql2Codecs.datetime),
 	timestamp: dateCodec(mysql2Codecs.timestamp),
+	bit: {
+		// The bytes of the value, the high one first
+		normalize: (bytes: Buffer): string => {
+			let bits = '';
+			for (let i = 0; i < bytes.length; i++) bits += byteBits[bytes[i]!]!;
+			return bits;
+		},
+		// Inside JSON the bytes would be characters of the text, some of them not valid ones
+		castInJson: (name) => sql`bin(${name})`,
+	},
 	vector: {
 		normalize: vectorFromBytes,
 		// Inside JSON the bytes travel as base64, so that a number is the same one however the row is read
