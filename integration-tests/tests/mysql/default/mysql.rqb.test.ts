@@ -1,9 +1,7 @@
 import 'dotenv/config';
-import { composeHint, requireEnv, retry } from '@drizzle/test-utils';
 import { defineRelations, DrizzleError, eq, sql, TransactionRollbackError } from 'drizzle-orm';
 import { alias, int, mysqlTable, snakeCase, time } from 'drizzle-orm/mysql-core';
-import { drizzle, type MySql2Database } from 'drizzle-orm/mysql2';
-import * as mysql from 'mysql2/promise';
+import type { MySql2Database } from 'drizzle-orm/mysql2';
 import { afterAll, beforeAll, beforeEach, expect, expectTypeOf, test } from 'vitest';
 import { fixtureReset } from '../fixture-reset';
 import relations from '../mysql.relations';
@@ -24,40 +22,35 @@ import {
 	usersToGroupsTable,
 } from '../mysql.schema';
 import type { AllTypes } from '../mysql.schema';
+import { type RqbConnection, rqbDriver } from '../rqb-driver';
 
 const ENABLE_LOGGING = false;
 
 declare module 'vitest' {
 	export interface TestContext {
 		mysqlDbV2: MySql2Database<typeof relations>;
-		mysqlClient: mysql.Connection;
+		mysqlClient: RqbConnection['client'];
 	}
 }
 
 let db: MySql2Database<typeof relations>;
-let client: mysql.Connection;
+let client: RqbConnection['client'];
+let connection: RqbConnection | undefined;
 
 beforeAll(async () => {
-	const connectionString = requireEnv('MYSQL_CONNECTION_STRING', composeHint('mysql'));
-
-	client = await retry(async () => {
-		const connection = await mysql.createConnection({
-			uri: connectionString,
-			supportBigNumbers: true,
-			bigNumberStrings: true,
-		});
-		await connection.connect();
-		return connection;
-	}, { interval: 1000, timeout: 30000 });
-	db = drizzle({ client, relations, logger: ENABLE_LOGGING });
+	connection = await rqbDriver.connect();
+	client = connection.client;
+	db = connection.drizzle(relations, ENABLE_LOGGING);
 });
 
 afterAll(async () => {
-	await client?.end().catch(console.error);
+	await connection?.close().catch(console.error);
 });
 
 // Built once and reset between tests (fixtureReset); built again only when a test changed it.
 const createFixture = async () => {
+	// MariaDB creates the foreign keys below, which MySQL ignores when written next to a column
+	await db.execute(sql`set foreign_key_checks = 0`);
 	await db.execute(sql`drop table if exists \`users\``);
 	await db.execute(sql`drop view if exists \`rqb_users_view\``);
 	await db.execute(sql`drop table if exists \`rqb_test_schema\`.\`users\``);
@@ -84,7 +77,7 @@ const createFixture = async () => {
 				\`id\` serial PRIMARY KEY NOT NULL,
 				\`name\` text NOT NULL,
 				\`verified\` boolean DEFAULT false NOT NULL,
-				\`invited_by\` bigint REFERENCES \`users\`(\`id\`)
+				\`invited_by\` bigint unsigned REFERENCES \`users\`(\`id\`)
 			);
 		`,
 	);
@@ -94,7 +87,7 @@ const createFixture = async () => {
 				\`id\` serial PRIMARY KEY NOT NULL,
 				\`name\` text NOT NULL,
 				\`verified\` boolean DEFAULT false NOT NULL,
-				\`invited_by\` bigint REFERENCES \`rqb_test_schema\`.\`users\`(\`id\`)
+				\`invited_by\` bigint unsigned REFERENCES \`rqb_test_schema\`.\`users\`(\`id\`)
 			);
 		`,
 	);
@@ -120,8 +113,8 @@ const createFixture = async () => {
 		sql`
 			CREATE TABLE \`users_to_groups\` (
 				\`id\` serial PRIMARY KEY NOT NULL,
-				\`user_id\` bigint REFERENCES \`users\`(\`id\`),
-				\`group_id\` bigint REFERENCES \`groups\`(\`id\`)
+				\`user_id\` bigint unsigned REFERENCES \`users\`(\`id\`),
+				\`group_id\` bigint unsigned REFERENCES \`groups\`(\`id\`)
 			);
 		`,
 	);
@@ -129,8 +122,8 @@ const createFixture = async () => {
 		sql`
 			CREATE TABLE \`rqb_test_schema\`.\`users_to_groups\` (
 				\`id\` serial PRIMARY KEY NOT NULL,
-				\`user_id\` bigint REFERENCES \`rqb_test_schema\`.\`users\`(\`id\`),
-				\`group_id\` bigint REFERENCES \`rqb_test_schema\`.\`groups\`(\`id\`)
+				\`user_id\` bigint unsigned REFERENCES \`rqb_test_schema\`.\`users\`(\`id\`),
+				\`group_id\` bigint unsigned REFERENCES \`rqb_test_schema\`.\`groups\`(\`id\`)
 			);
 		`,
 	);
@@ -139,7 +132,7 @@ const createFixture = async () => {
 			CREATE TABLE \`posts\` (
 				\`id\` serial PRIMARY KEY NOT NULL,
 				\`content\` text NOT NULL,
-				\`owner_id\` bigint REFERENCES \`users\`(\`id\`),
+				\`owner_id\` bigint unsigned REFERENCES \`users\`(\`id\`),
 				\`created_at\` timestamp DEFAULT CURRENT_TIMESTAMP NOT NULL
 			);
 		`,
@@ -149,7 +142,7 @@ const createFixture = async () => {
 			CREATE TABLE \`rqb_test_schema\`.\`posts\` (
 				\`id\` serial PRIMARY KEY NOT NULL,
 				\`content\` text NOT NULL,
-				\`owner_id\` bigint REFERENCES \`rqb_test_schema\`.\`users\`(\`id\`),
+				\`owner_id\` bigint unsigned REFERENCES \`rqb_test_schema\`.\`users\`(\`id\`),
 				\`created_at\` timestamp DEFAULT CURRENT_TIMESTAMP NOT NULL
 			);
 		`,
@@ -173,8 +166,8 @@ const createFixture = async () => {
 			CREATE TABLE \`comments\` (
 				\`id\` serial PRIMARY KEY NOT NULL,
 				\`content\` text NOT NULL,
-				\`creator\` bigint REFERENCES \`users\`(\`id\`),
-				\`post_id\` bigint REFERENCES \`posts\`(\`id\`),
+				\`creator\` bigint unsigned REFERENCES \`users\`(\`id\`),
+				\`post_id\` bigint unsigned REFERENCES \`posts\`(\`id\`),
 				\`created_at\` timestamp DEFAULT CURRENT_TIMESTAMP NOT NULL
 			);
 		`,
@@ -183,8 +176,8 @@ const createFixture = async () => {
 		sql`
 			CREATE TABLE \`comment_likes\` (
 				\`id\` serial PRIMARY KEY NOT NULL,
-				\`creator\` bigint REFERENCES \`users\`(\`id\`),
-				\`comment_id\` bigint REFERENCES \`comments\`(\`id\`),
+				\`creator\` bigint unsigned REFERENCES \`users\`(\`id\`),
+				\`comment_id\` bigint unsigned REFERENCES \`comments\`(\`id\`),
 				\`created_at\` timestamp DEFAULT CURRENT_TIMESTAMP NOT NULL
 			);
 		`,
@@ -217,11 +210,13 @@ const createFixture = async () => {
 			);
 		`,
 	);
+	await db.execute(sql`set foreign_key_checks = 1`);
 };
 
 let resetFixture: () => Promise<void>;
 
 beforeEach(async (ctx) => {
+	if (rqbDriver.skip.has(ctx.task.name)) ctx.skip();
 	ctx.mysqlDbV2 = db;
 	ctx.mysqlClient = client;
 	resetFixture ??= fixtureReset(client, ['', 'rqb_test_schema'], createFixture);
@@ -12753,7 +12748,7 @@ test('[Find many] time column parsing', async () => {
 			}),
 		},
 	}));
-	const db = drizzle({ client, relations });
+	const db = connection!.drizzle(relations);
 	await db.execute(sql`DROP TABLE IF EXISTS \`notices\`;`);
 	await db.execute(sql`DROP TABLE IF EXISTS \`studios\`;`);
 	await db.execute(sql`
@@ -12791,7 +12786,7 @@ test('[Find many] time column parsing', async () => {
 test('alltypes', async () => {
 	await db.execute(sql`
 		CREATE TABLE \`all_types\` (
-				\`serial\` serial AUTO_INCREMENT,
+				\`serial\` serial,
 				\`blob\` blob,
 				\`blob_str\` blob,
 				\`bigint53\` bigint,
