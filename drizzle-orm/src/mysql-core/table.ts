@@ -76,6 +76,7 @@ export function mysqlTableWithSchema<
 	schema: TSchemaName,
 	casing: Casing | undefined,
 	baseName = name,
+	tableClass: typeof MySqlTable = MySqlTable,
 ): MySqlTableWithColumns<{
 	name: TTableName;
 	schema: TSchemaName;
@@ -84,7 +85,7 @@ export function mysqlTableWithSchema<
 	isAlias: false;
 }> {
 	const casingFn = getCasingFn(casing);
-	const rawTable = new MySqlTable<{
+	const rawTable = new tableClass<{
 		name: TTableName;
 		schema: TSchemaName;
 		columns: BuildColumns<TTableName, TColumnsMap, 'mysql'>;
@@ -122,7 +123,10 @@ export function mysqlTableWithSchema<
 	return table as any;
 }
 
-export interface MySqlTableFn<TSchemaName extends string | undefined = undefined> {
+export interface MySqlTableFn<
+	TSchemaName extends string | undefined = undefined,
+	TColumnBuilders = MySqlColumnBuilders,
+> {
 	<
 		TTableName extends string,
 		TColumnsMap extends Record<string, ColumnBuilderBase>,
@@ -145,7 +149,7 @@ export interface MySqlTableFn<TSchemaName extends string | undefined = undefined
 		TColumnsMap extends Record<string, ColumnBuilderBase>,
 	>(
 		name: TTableName,
-		columns: (columnTypes: MySqlColumnBuilders) => TColumnsMap,
+		columns: (columnTypes: TColumnBuilders) => TColumnsMap,
 		extraConfig?: (
 			self: BuildColumns<TTableName, TColumnsMap, 'mysql'>,
 		) => (MySqlTableExtraConfigValue | MySqlTableExtraConfigValue[])[],
@@ -220,7 +224,7 @@ export interface MySqlTableFn<TSchemaName extends string | undefined = undefined
 		TColumnsMap extends Record<string, ColumnBuilderBase>,
 	>(
 		name: TTableName,
-		columns: (columnTypes: MySqlColumnBuilders) => TColumnsMap,
+		columns: (columnTypes: TColumnBuilders) => TColumnsMap,
 		extraConfig: (self: BuildColumns<TTableName, TColumnsMap, 'mysql'>) => MySqlTableExtraConfig,
 	): MySqlTableWithColumns<{
 		name: TTableName;
