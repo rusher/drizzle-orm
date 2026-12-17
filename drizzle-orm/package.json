@@ -47,6 +47,7 @@
 		"orm",
 		"pg",
 		"mysql",
+		"mariadb",
 		"singlestore",
 		"postgresql",
 		"postgres",
@@ -101,6 +102,7 @@
 		"bun-types": "*",
 		"effect": ">=4.2.0",
 		"expo-sqlite": ">=14.0.0",
+		"mariadb": ">=3.5.6",
 		"mssql": ">=11.0.1",
 		"mysql2": ">=2",
 		"pg": ">=8",
@@ -122,6 +124,9 @@
 			"optional": true
 		},
 		"mysql2": {
+			"optional": true
+		},
+		"mariadb": {
 			"optional": true
 		},
 		"@vercel/postgres": {
@@ -302,6 +307,7 @@
 		"effect": "catalog:",
 		"expo-sqlite": "^14.0.0",
 		"glob": "catalog:",
+		"mariadb": "catalog:",
 		"mssql": "catalog:",
 		"mysql2": "catalog:",
 		"pg": "catalog:",

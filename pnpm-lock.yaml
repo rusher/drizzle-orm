@@ -357,6 +357,9 @@ catalogs:
     hono:
       specifier: ^4.12.27
       version: 4.12.27
+    mariadb:
+      specifier: ^3.5.6
+      version: 3.5.6
     mssql:
       specifier: ^12.0.0
       version: 12.1.1
@@ -923,6 +926,9 @@ importers:
       glob:
         specifier: 'catalog:'
         version: 11.1.0
+      mariadb:
+        specifier: 'catalog:'
+        version: 3.5.6
       mssql:
         specifier: 'catalog:'
         version: 12.1.1(supports-color@10.2.2)
@@ -1276,6 +1282,9 @@ importers:
       json-rules-engine:
         specifier: ^7.3.1
         version: 7.3.1
+      mariadb:
+        specifier: 'catalog:'
+        version: 3.5.6
       mssql:
         specifier: 'catalog:'
         version: 12.1.1(supports-color@10.2.2)
@@ -5119,6 +5128,9 @@ packages:
   '@types/estree@1.0.8':
     resolution: {integrity: sha512-dWHzHa2WqEXI/O1E9OjrocMTKJl2mSrEolh1Iomrv6U+JuNwaHXsXx9bLu5gG7BUWFIN0skIQJQ/L1rIex4X6w==}
 
+  '@types/geojson@7946.0.16':
+    resolution: {integrity: sha512-6C8nqWur3j98U6+lXDfTUWIfgvZU+EumvpHKcYjujKH7woYyLj2sUmff0tRhrqM7BohUw7Pz3ZB1jj2gW9Fvmg==}
+
   '@types/glob@8.1.0':
     resolution: {integrity: sha512-IO+MJPVhoqz+28h1qLAcBEH2+xHMK6MTyHJc7MTnnYb6wsoLR29POVGJ7LycmVXIqyy/4/2ShP5sUwTXuOwb/w==}
 
@@ -8494,6 +8506,10 @@ packages:
     resolution: {integrity: sha512-F9ODfyqML2coTIsQpSkRHnLSZMtkU8Q+mSfcaIyKwy58u+8k5nvAYeiNhsyMARvzNcXJ9QfWVrcPsC9e9rAxtg==}
     engines: {node: 20 || >=22}
 
+  lru-cache@11.5.4:
+    resolution: {integrity: sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw==}
+    engines: {node: 20 || >=22}
+
   lru-cache@5.1.1:
     resolution: {integrity: sha512-KpNARQA3Iwv+jTA0utUVVbrh+Jlrr1Fv0e56GGzAFOXN7dk/FviaDW8LHmK52DlcH4WP2n6gI8vN1aesBFgo9w==}
 
@@ -8537,6 +8553,10 @@ packages:
   map-age-cleaner@0.1.3:
     resolution: {integrity: sha512-bJzx6nMoP6PDLPBFmg7+xRKeFZvFboMrGlxmNj9ClvX53KrmvM5bXFXEWjbz4cz1AFn+jWJ9z/DJSz7hrs0w3w==}
     engines: {node: '>=6'}
+
+  mariadb@3.5.6:
+    resolution: {integrity: sha512-6jRhemv/p+BmNrkxQ6cAuu0rQS50ZXI31SsZi0iWx1AtMrmjFvErcejkhIk5Gn84ss8aHGmk6bfwZswdT6pdHg==}
+    engines: {node: '>= 20.0.0'}
 
   marked-terminal@7.1.0:
     resolution: {integrity: sha512-+pvwa14KZL74MVXjYdPR3nSInhGhNvPce/3mqLVZT2oUvt654sL1XImFuLZ1pkA866IYZ3ikDTOFUIC7XzpZZg==}
@@ -14737,6 +14757,8 @@ snapshots:
 
   '@types/estree@1.0.8': {}
 
+  '@types/geojson@7946.0.16': {}
+
   '@types/glob@8.1.0':
     dependencies:
       '@types/minimatch': 5.1.2
@@ -17943,6 +17965,8 @@ snapshots:
 
   lru-cache@11.2.2: {}
 
+  lru-cache@11.5.4: {}
+
   lru-cache@5.1.1:
     dependencies:
       yallist: 3.1.1
@@ -17980,6 +18004,14 @@ snapshots:
   map-age-cleaner@0.1.3:
     dependencies:
       p-defer: 1.0.0
+
+  mariadb@3.5.6:
+    dependencies:
+      '@types/geojson': 7946.0.16
+      '@types/node': 25.5.0
+      denque: 2.1.0
+      iconv-lite: 0.7.3
+      lru-cache: 11.5.4
 
   marked-terminal@7.1.0(marked@9.1.2):
     dependencies:
@@ -20075,7 +20107,7 @@ snapshots:
       '@azure/identity': 4.13.0(supports-color@10.2.2)
       '@azure/keyvault-keys': 4.10.0(supports-color@10.2.2)
       '@js-joda/core': 5.6.5
-      '@types/node': 25.5.0
+      '@types/node': 26.1.2
       bl: 6.1.5
       iconv-lite: 0.6.3
       js-md4: 0.3.2
