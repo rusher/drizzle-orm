@@ -31,6 +31,7 @@ export * from './casing.ts';
 export * from './codecs.ts';
 export * from './db.ts';
 export * from './dialect.ts';
+export * from './functions.ts';
 export * from './query-builders/index.ts';
 export * from './schema.ts';
 export * from './session.ts';

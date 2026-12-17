@@ -20,6 +20,8 @@ export const MARIADB_MINIMUM_VERSION: MariaDbVersion = { major: 10, minor: 11, p
 export const mariadbCapabilities = {
 	/** `with ... update` and `with ... delete` */
 	cteInUpdateDelete: { major: 12, minor: 3, patch: 1 },
+	/** `update ... returning` and `old_value()` */
+	updateReturning: { major: 13, minor: 0, patch: 1 },
 } as const satisfies Record<string, MariaDbVersion>;
 
 export type MariaDbCapability = keyof typeof mariadbCapabilities;

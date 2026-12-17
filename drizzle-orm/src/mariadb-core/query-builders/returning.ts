@@ -1,5 +1,6 @@
+import { DrizzleError } from '~/errors.ts';
 import type { MySqlColumn } from '~/mysql-core/columns/common.ts';
-import type { SelectedFieldsOrdered } from '~/mysql-core/query-builders/select.types.ts';
+import type { SelectedFieldsFlat, SelectedFieldsOrdered } from '~/mysql-core/query-builders/select.types.ts';
 import type { MySqlTable } from '~/mysql-core/table.ts';
 import type { SQL } from '~/sql/sql.ts';
 import { Table } from '~/table.ts';
@@ -10,6 +11,7 @@ import type { MariaDbPreparedQuery, MariaDbSession } from '../session.ts';
 
 /** The `returning` clauses of a table that depend on nothing but the table */
 interface TableReturning {
+	all?: SelectedFieldsOrdered;
 	ids?: SelectedFieldsOrdered;
 }
 
@@ -23,6 +25,27 @@ function returningOfTable(table: MySqlTable, dialect: MariaDbDialect): TableRetu
 	if (!tables) tableReturning.set(dialect, tables = new WeakMap());
 	let returning = tables.get(table);
 	if (!returning) tables.set(table, returning = {});
+
+	return returning;
+}
+
+/**
+ * @internal
+ * The fields of a `returning` clause, each with the codec that decodes it: the given ones, of which a clause has
+ * one at least, or every column of the table
+ */
+export function orderReturning(
+	fields: SelectedFieldsFlat | undefined,
+	table: MySqlTable,
+	dialect: MariaDbDialect,
+): SelectedFieldsOrdered {
+	if (fields === undefined) {
+		const cached = returningOfTable(table, dialect);
+		return cached.all ??= orderSelectedFields<MySqlColumn>(table[Table.Symbol.Columns], undefined, dialect.codecs);
+	}
+
+	const returning = orderSelectedFields<MySqlColumn>(fields, undefined, dialect.codecs);
+	if (returning.length === 0) throw new DrizzleError({ message: '`returning()` needs at least one field' });
 
 	return returning;
 }
