@@ -1,6 +1,21 @@
 import type { Codec } from '~/codecs.ts';
 import type { MariaDbCodecs } from '~/mariadb-core/codecs.ts';
 import { mysql2Codecs } from '~/mysql2/codecs.ts';
+import { sql } from '~/sql/sql.ts';
+
+/** A `vector` value as the server sends it: each number as a 32-bit float, the low byte first */
+const vectorFromBytes = (bytes: Buffer): number[] => {
+	const length = bytes.length / 4;
+	const vector = new Array<number>(length);
+	if (length > 8) {
+		// A view reads the numbers of a long vector 2 to 5 times faster. For a short one it costs more than it saves
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		for (let i = 0; i < length; i++) vector[i] = view.getFloat32(i * 4, true);
+	} else {
+		for (let i = 0; i < length; i++) vector[i] = bytes.readFloatLE(i * 4);
+	}
+	return vector;
+};
 
 /**
  * A `date`, `datetime` or `timestamp`. The connector reads it as a `Date` of the date and time in UTC (`utcDates`)
@@ -30,4 +45,10 @@ export const mariadbCodecs: MariaDbCodecs = {
 	date: dateCodec(mysql2Codecs.date),
 	datetime: dateCodec(mysql2Codecs.datetime),
 	timestamp: dateCodec(mysql2Codecs.timestamp),
+	vector: {
+		normalize: vectorFromBytes,
+		// Inside JSON the bytes travel as base64, so that a number is the same one however the row is read
+		castInJson: (name) => sql`to_base64(${name})`,
+		normalizeInJson: (value: string) => vectorFromBytes(Buffer.from(value, 'base64')),
+	},
 };
