@@ -211,7 +211,8 @@ export type MySqlInsertWithout<T extends AnyMySqlInsert, TDynamic extends boolea
 				T['_']['queryResult'],
 				T['_']['returning'],
 				TDynamic,
-				T['_']['excludedMethods'] | K
+				T['_']['excludedMethods'] | K,
+				T['_']['row']
 			>,
 			T['_']['excludedMethods'] | K
 		>;
@@ -222,7 +223,8 @@ export type MySqlInsertDynamic<T extends AnyMySqlInsert> = MySqlInsertKind<
 	T['_']['queryResult'],
 	T['_']['returning'],
 	true,
-	never
+	never,
+	T['_']['row']
 >;
 
 export type MySqlInsertOnDuplicateKeyUpdateConfig<T extends AnyMySqlInsert> = {
@@ -242,14 +244,15 @@ export type MySqlInsertReturning<T extends AnyMySqlInsert> = T extends any ? MyS
 			T['_']['queryResult'],
 			InferModelFromColumns<GetPrimarySerialOrDefaultKeys<T['_']['table']['_']['columns']>>,
 			T['_']['dynamic'],
-			T['_']['excludedMethods']
+			T['_']['excludedMethods'],
+			T['_']['row']
 		>,
 		T['_']['dynamic'],
 		'$returningId' | 'onDuplicateKeyUpdate'
 	>
 	: never;
 
-export type AnyMySqlInsert = MySqlInsertBase<any, any, any, any, any, any>;
+export type AnyMySqlInsert = MySqlInsertBase<any, any, any, any, any, any, any>;
 
 export interface MySqlInsertHKTBase {
 	/** How the builder's runtime wraps its results */
@@ -259,6 +262,8 @@ export interface MySqlInsertHKTBase {
 	returning: unknown;
 	dynamic: boolean;
 	excludedMethods: string;
+	/** Row of the result, for a dialect built on this one whose statement returns rows. `never`: no rows */
+	row: unknown;
 	_type: unknown;
 }
 
@@ -269,7 +274,8 @@ export interface MySqlInsertHKT extends MySqlInsertHKTBase {
 		Assume<this['queryResult'], MySqlQueryResultHKT>,
 		Assume<this['returning'], Record<string, unknown> | undefined>,
 		this['dynamic'],
-		this['excludedMethods']
+		this['excludedMethods'],
+		this['row']
 	>;
 }
 
@@ -280,12 +286,14 @@ export type MySqlInsertKind<
 	TReturning extends Record<string, unknown> | undefined = undefined,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
+	TRow = never,
 > = (T & {
 	table: TTable;
 	queryResult: TQueryResult;
 	returning: TReturning;
 	dynamic: TDynamic;
 	excludedMethods: TExcludedMethods;
+	row: TRow;
 })['_type'];
 
 export interface MySqlInsertBase<
@@ -295,12 +303,13 @@ export interface MySqlInsertBase<
 	TReturning extends Record<string, unknown> | undefined = undefined,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
+	TRow = never,
 > extends
 	SQLWrapper,
 	MySqlRunnableQueryMethods<
 		THKT['runtime'],
 		TReturning extends undefined ? MySqlQueryResultKind<TQueryResult, never> : TReturning[],
-		never
+		TRow
 	>
 {
 	readonly _: {
@@ -311,6 +320,7 @@ export interface MySqlInsertBase<
 		readonly dynamic: TDynamic;
 		readonly excludedMethods: TExcludedMethods;
 		readonly returning: TReturning;
+		readonly row: TRow;
 		readonly result: TReturning extends undefined ? MySqlQueryResultKind<TQueryResult, never> : TReturning[];
 	};
 }
@@ -338,6 +348,8 @@ export class MySqlInsertBase<
 	TDynamic extends boolean = false,
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	TExcludedMethods extends string = never,
+	// eslint-disable-next-line @typescript-eslint/no-unused-vars
+	TRow = never,
 > implements SQLWrapper {
 	static readonly [entityKind]: string = 'MySqlInsert';
 	static [Symbol.hasInstance](value: unknown): boolean {

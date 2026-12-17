@@ -16,11 +16,12 @@ export interface MySqlAsyncInsertHKT extends MySqlInsertHKTBase {
 		Assume<this['queryResult'], MySqlQueryResultHKT>,
 		Assume<this['returning'], Record<string, unknown> | undefined>,
 		this['dynamic'],
-		this['excludedMethods']
+		this['excludedMethods'],
+		this['row']
 	>;
 }
 
-export type AnyMySqlAsyncInsert = MySqlAsyncInsertBase<any, any, any, any, any>;
+export type AnyMySqlAsyncInsert = MySqlAsyncInsertBase<any, any, any, any, any, any>;
 
 export type MySqlAsyncInsertPrepare<
 	T extends AnyMySqlAsyncInsert,
@@ -28,7 +29,7 @@ export type MySqlAsyncInsertPrepare<
 > = MySqlAsyncPreparedQuery<
 	MySqlPreparedQueryConfig & {
 		execute: TReturning extends undefined ? MySqlQueryResultKind<T['_']['queryResult'], never> : TReturning[];
-		iterator: never;
+		iterator: T['_']['row'];
 	}
 >;
 
@@ -47,12 +48,13 @@ export interface MySqlAsyncInsertBase<
 	TDynamic extends boolean = false,
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	TExcludedMethods extends string = never,
+	TRow = never,
 > extends QueryPromise<TReturning extends undefined ? MySqlQueryResultKind<TQueryResult, never> : TReturning[]> {
 	/**
 	 * Runs the query and returns an async iterator over its rows, with values for any `sql.placeholder()` it contains.
 	 * Streams rows when the driver supports it
 	 */
-	iterator(placeholderValues?: Record<string, unknown>): AsyncGenerator<never>;
+	iterator(placeholderValues?: Record<string, unknown>): AsyncGenerator<TRow>;
 }
 
 export class MySqlAsyncInsertBase<
@@ -61,7 +63,8 @@ export class MySqlAsyncInsertBase<
 	TReturning extends Record<string, unknown> | undefined = undefined,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
-> extends MySqlInsertBase<MySqlAsyncInsertHKT, TTable, TQueryResult, TReturning, TDynamic, TExcludedMethods>
+	TRow = never,
+> extends MySqlInsertBase<MySqlAsyncInsertHKT, TTable, TQueryResult, TReturning, TDynamic, TExcludedMethods, TRow>
 	implements
 		RunnableQuery<TReturning extends undefined ? MySqlQueryResultKind<TQueryResult, never> : TReturning[], 'mysql'>
 {

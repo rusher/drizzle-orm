@@ -94,7 +94,8 @@ export type MySqlUpdateWithout<
 		T['_']['table'],
 		T['_']['queryResult'],
 		TDynamic,
-		T['_']['excludedMethods'] | K
+		T['_']['excludedMethods'] | K,
+		T['_']['row']
 	>,
 	T['_']['excludedMethods'] | K
 >;
@@ -104,7 +105,8 @@ export type MySqlUpdateDynamic<T extends AnyMySqlUpdate> = MySqlUpdateKind<
 	T['_']['table'],
 	T['_']['queryResult'],
 	true,
-	never
+	never,
+	T['_']['row']
 >;
 
 export type MySqlUpdate<
@@ -112,7 +114,7 @@ export type MySqlUpdate<
 	TQueryResult extends MySqlQueryResultHKT = AnyMySqlQueryResultHKT,
 > = MySqlUpdateBase<MySqlUpdateHKT, TTable, TQueryResult, true, never>;
 
-export type AnyMySqlUpdate = MySqlUpdateBase<any, any, any, any, any>;
+export type AnyMySqlUpdate = MySqlUpdateBase<any, any, any, any, any, any>;
 
 export interface MySqlUpdateHKTBase {
 	/** How the builder's runtime wraps its results */
@@ -121,6 +123,8 @@ export interface MySqlUpdateHKTBase {
 	queryResult: unknown;
 	dynamic: boolean;
 	excludedMethods: string;
+	/** Row of the result, for a dialect built on this one whose statement returns rows. `never`: no rows */
+	row: unknown;
 	_type: unknown;
 }
 
@@ -130,7 +134,8 @@ export interface MySqlUpdateHKT extends MySqlUpdateHKTBase {
 		Assume<this['table'], MySqlTable>,
 		Assume<this['queryResult'], MySqlQueryResultHKT>,
 		this['dynamic'],
-		this['excludedMethods']
+		this['excludedMethods'],
+		this['row']
 	>;
 }
 
@@ -140,11 +145,13 @@ export type MySqlUpdateKind<
 	TQueryResult extends MySqlQueryResultHKT,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
+	TRow = never,
 > = (T & {
 	table: TTable;
 	queryResult: TQueryResult;
 	dynamic: TDynamic;
 	excludedMethods: TExcludedMethods;
+	row: TRow;
 })['_type'];
 
 export interface MySqlUpdateBase<
@@ -153,13 +160,15 @@ export interface MySqlUpdateBase<
 	TQueryResult extends MySqlQueryResultHKT,
 	TDynamic extends boolean = false,
 	TExcludedMethods extends string = never,
-> extends SQLWrapper, MySqlRunnableQueryMethods<THKT['runtime'], MySqlQueryResultKind<TQueryResult, never>, never> {
+	TRow = never,
+> extends SQLWrapper, MySqlRunnableQueryMethods<THKT['runtime'], MySqlQueryResultKind<TQueryResult, TRow>, TRow> {
 	readonly _: {
 		readonly hkt: THKT;
 		readonly table: TTable;
 		readonly queryResult: TQueryResult;
 		readonly dynamic: TDynamic;
 		readonly excludedMethods: TExcludedMethods;
+		readonly row: TRow;
 	};
 }
 
@@ -172,6 +181,8 @@ export class MySqlUpdateBase<
 	TDynamic extends boolean = false,
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	TExcludedMethods extends string = never,
+	// eslint-disable-next-line @typescript-eslint/no-unused-vars
+	TRow = never,
 > implements SQLWrapper {
 	static readonly [entityKind]: string = 'MySqlUpdate';
 	static [Symbol.hasInstance](value: unknown): boolean {
