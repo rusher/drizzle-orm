@@ -147,6 +147,9 @@ jobs:
           # self-hosted machine runs only as many jobs at once as it has runner instances.
           - shard: int:mysql+int:planetscale
             dbs: [mysql, planetscale]
+          # mysql: one test checks that the MariaDB driver refuses a MySQL server.
+          - shard: int:mariadb
+            dbs: [mariadb, mysql]
           - shard: int:postgres
             dbs: [postgres, postgres-http-gateway]
           - shard: int:neon

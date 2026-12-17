@@ -1,6 +1,7 @@
 services:
   mariadb:
-    image: mariadb:11.8
+    # MARIADB_VERSION picks another release: the MariaDB dialect of drizzle-orm is tested on several
+    image: mariadb:${MARIADB_VERSION:-11.8}
     network_mode: bridge
     # Test data only: no forced disk writes or binary log.
     command: --innodb-flush-log-at-trx-commit=0 --sync-binlog=0 --innodb-doublewrite=OFF --innodb-log-file-size=16M
